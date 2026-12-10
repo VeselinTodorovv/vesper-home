@@ -49,7 +49,7 @@ final class FocusVideoPlayer {
         U.MAIN.postDelayed(pendingStart, FOCUS_DELAY_MS);
     }
 
-    /** Stops active playback and detaches the TextureView while keeping the MediaPlayer reusable. */
+    /** Stops active playback, detaches the TextureView, and releases Surface + SurfaceTexture immediately. */
     void stop() {
         token++;
         if (pendingStart != null) {
@@ -57,6 +57,7 @@ final class FocusVideoPlayer {
             pendingStart = null;
         }
         if (player != null) {
+            try { player.setSurface(null); } catch (Throwable ignored) {}
             try {
                 if (player.isPlaying()) player.stop();
             } catch (Throwable ignored) {}
@@ -69,7 +70,7 @@ final class FocusVideoPlayer {
         detachTexture();
     }
 
-    /** Fully releases the MediaPlayer and Surface (call in onPause, onStop, onTrimMemory, onDestroy). */
+    /** Fully releases MediaPlayer, Surface, SurfaceTexture, and TextureView (call in onPause/onStop/onTrimMemory/onDestroy). */
     void release() {
         stop();
         releasePlayerOnly();
@@ -89,22 +90,27 @@ final class FocusVideoPlayer {
     }
 
     private void detachTexture() {
+        if (player != null) {
+            try { player.setSurface(null); } catch (Throwable ignored) {}
+        }
+        if (surface != null) {
+            try { surface.release(); } catch (Throwable ignored) {}
+            surface = null;
+        }
         if (textureView != null) {
+            SurfaceTexture st = textureView.getSurfaceTexture();
             textureView.setSurfaceTextureListener(null);
             textureView.animate().cancel();
             textureView.setAlpha(0f);
             if (textureView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) textureView.getParent()).removeView(textureView);
             }
+            if (st != null) {
+                try { st.release(); } catch (Throwable ignored) {}
+            }
+            textureView = null;
         }
         currentHost = null;
-        if (surface != null) {
-            if (player != null) {
-                try { player.setSurface(null); } catch (Throwable ignored) {}
-            }
-            try { surface.release(); } catch (Throwable ignored) {}
-            surface = null;
-        }
     }
 
     private void attachAndPlay(Context ctx, final ViewGroup host, final File clip, final int tok) {

@@ -234,10 +234,10 @@ final class V {
     static void unclip(View v) {
         if (!(v instanceof android.view.ViewGroup)) return;
         android.view.ViewGroup g = (android.view.ViewGroup) v;
-        g.setClipToPadding(false);
-        boolean scrolls = g instanceof android.widget.ScrollView || g instanceof android.widget.HorizontalScrollView
-                || g instanceof android.widget.AbsListView;
-        if (!scrolls) g.setClipChildren(false);
+        boolean vScroll = g instanceof android.widget.ScrollView;
+        boolean hScroll = g instanceof android.widget.HorizontalScrollView || g instanceof android.widget.AbsListView;
+        if (!vScroll) g.setClipToPadding(false);
+        if (!vScroll && !hScroll) g.setClipChildren(false);
         for (int i = 0; i < g.getChildCount(); i++) unclip(g.getChildAt(i));
     }
 

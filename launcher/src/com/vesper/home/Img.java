@@ -22,7 +22,7 @@ final class Img {
 
     private static final String TAG = "VesperImg";
     private static final LruCache<String, Bitmap> mem = new LruCache<String, Bitmap>(
-            (int) Math.min(48 * 1024, Runtime.getRuntime().maxMemory() / 1024 / 6)) {
+            (int) Math.min(24 * 1024, Runtime.getRuntime().maxMemory() / 1024 / 8)) {
         @Override protected int sizeOf(String k, Bitmap b) { return b.getByteCount() / 1024; }
     };
 
@@ -88,8 +88,10 @@ final class Img {
                 b = s;
             }
             if (b != null && reqW >= 900) b.prepareToDraw();
-            if (b != null) mem.put(key, b);
-            else f.delete();
+            // Cache thumbnails/posters/logos in memory; skip full-screen backdrops (>= 900px) so old
+            // hero walls don't pile up in Native Heap + Skia GPU texture cache on 2 GB TV boxes.
+            if (b != null && reqW < 900) mem.put(key, b);
+            else if (b == null) f.delete();
             return b;
         } catch (Throwable t) {
             Log.w(TAG, "image load failed: " + t.getClass().getSimpleName()); // never the link: it can carry a login

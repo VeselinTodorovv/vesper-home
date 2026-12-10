@@ -464,7 +464,8 @@ final class XperienceClient {
     private XperienceClient() {}
 
     static String baseUrl(Context c) {
-        return U.prefs(c).getString(U.P_XPERIENCE_URL, "");
+        String norm = Parser.normalizeBaseUrl(U.prefs(c).getString(U.P_XPERIENCE_URL, ""));
+        return norm == null ? "" : norm;
     }
 
     static boolean isConfigured(Context c) {
@@ -563,6 +564,7 @@ final class XperienceClient {
         String body = cachedHttpGet(c, "xp_manifest:" + base, url, MANIFEST_TTL_MS);
         List<ManifestCatalog> parsed = Parser.parseManifestCatalogs(body);
         if (!parsed.isEmpty()) {
+            Log.i(TAG, "manifest loaded: " + parsed.size() + " catalogs");
             synchronized (LOCK) {
                 memManifest = parsed;
                 memManifestAt = now;
@@ -658,6 +660,7 @@ final class XperienceClient {
         File dst = new File(dir, md5(url) + ".mp4");
         if (dst.exists() && dst.length() > 0) {
             dst.setLastModified(System.currentTimeMillis());
+            Log.i(TAG, "focusVideo DISK CACHE HIT: " + dst.getName() + " (" + dst.length() + " bytes)");
             return dst;
         }
         File tmp = null;
@@ -699,6 +702,7 @@ final class XperienceClient {
                 return null;
             }
             trimVideoCache(dir);
+            Log.i(TAG, "focusVideo NETWORK DOWNLOAD -> cached: " + dst.getName() + " (" + dst.length() + " bytes)");
             return dst;
         } catch (Throwable t) {
             if (tmp != null) tmp.delete();
@@ -748,20 +752,37 @@ final class XperienceClient {
     private static String httpGet(String url) {
         HttpURLConnection con = null;
         try {
-            con = (HttpURLConnection) new URL(url).openConnection();
-            con.setConnectTimeout(7000);
-            con.setReadTimeout(12000);
-            con.setInstanceFollowRedirects(true);
-            con.setRequestProperty("User-Agent", "VesperHome/1.0 (Android TV)");
-            if (con.getResponseCode() != 200) return null;
-            try (InputStream in = con.getInputStream()) {
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-                return bo.toString("UTF-8");
+            URL u = new URL(url);
+            for (int hop = 0; hop < 4; hop++) {
+                con = (HttpURLConnection) u.openConnection();
+                con.setConnectTimeout(7000);
+                con.setReadTimeout(12000);
+                con.setInstanceFollowRedirects(true);
+                con.setRequestProperty("User-Agent", "VesperHome/1.0 (Android TV)");
+                con.setRequestProperty("Accept", "application/json");
+                int code = con.getResponseCode();
+                if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                        && con.getHeaderField("Location") != null) {
+                    u = new URL(u, con.getHeaderField("Location"));
+                    con.disconnect();
+                    con = null;
+                    continue;
+                }
+                if (code != 200) {
+                    Log.w(TAG, "httpGet failed: HTTP " + code);
+                    return null;
+                }
+                try (InputStream in = con.getInputStream()) {
+                    ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                    return bo.toString("UTF-8");
+                }
             }
+            return null;
         } catch (Throwable t) {
+            Log.w(TAG, "httpGet error: " + t.getClass().getSimpleName());
             return null;
         } finally {
             if (con != null) con.disconnect();

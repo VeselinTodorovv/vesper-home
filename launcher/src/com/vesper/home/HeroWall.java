@@ -104,7 +104,7 @@ final class HeroWall extends FrameLayout implements Glass.Source {
         if (old >= 0) {
             final ImageView o = iv[old];
             postDelayed(() -> {
-                if (gen == showGen && front != old) {
+                if (front != old) {
                     o.setAlpha(0f);
                     o.setImageDrawable(null); // let the old picture's memory go
                 }

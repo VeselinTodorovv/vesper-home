@@ -836,6 +836,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             }
         }
         V.unclip(root);
+        if (shelvesScroll != null) {
+            shelvesScroll.setClipChildren(true);
+            shelvesScroll.setClipToPadding(true);
+        }
         detailsSheet = new DetailsSheet(this, root, true, () -> {
             // Opened from Search and closed with Back: return to the search results, not to Home.
             boolean backToSearch = searchUnderDetails && searchSheet != null && detailsSheet != null && detailsSheet.closedByBack();
@@ -1309,7 +1313,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
             android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
             am.getMemoryInfo(mi);
-            WALL_W = mi.totalMem >= (2L << 30) ? 1920 : 1280;
+            WALL_W = mi.totalMem >= (3L << 30) ? 1920 : 1280;
         } catch (Throwable ignored) {
             WALL_W = 1280;
         }
@@ -1817,6 +1821,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         area.addView(dockArea, U.flp(U.MATCH, U.WRAP, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
 
         shelvesBox = U.col(this);
+        shelvesBox.setPadding(0, V.dp(8), 0, V.dp(140));
         shelvesBox.setClipChildren(false);
         shelvesBox.setClipToPadding(false);
         buildContinue(shelvesBox);
@@ -1826,11 +1831,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
         shelvesScroll = new ServiceActivity.AnchoredScroll(this);
         shelvesScroll.setVerticalScrollBarEnabled(false);
-        shelvesScroll.setVerticalFadingEdgeEnabled(true);
-        shelvesScroll.setFadingEdgeLength(V.dp(18));
+        shelvesScroll.setVerticalFadingEdgeEnabled(false);
         shelvesScroll.setFocusable(false);
-        shelvesScroll.setClipChildren(false);
-        shelvesScroll.setClipToPadding(false);
+        shelvesScroll.setClipChildren(true);
+        shelvesScroll.setClipToPadding(true);
+        shelvesScroll.setOutlineProvider(android.view.ViewOutlineProvider.BOUNDS);
+        shelvesScroll.setClipToOutline(true);
         shelvesScroll.addView(shelvesBox, new FrameLayout.LayoutParams(U.MATCH, U.WRAP));
         shelvesScroll.setVisibility(View.GONE);
         shelvesScroll.setAlpha(0f);
@@ -2013,6 +2019,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         fillServices();
         fillApps();
         V.unclip(root);
+        if (shelvesScroll != null) {
+            shelvesScroll.setClipChildren(true);
+            shelvesScroll.setClipToPadding(true);
+        }
         if (cinemaDock) {
             defaultFocusId = spotReady() ? spotBtn.getId()
                     : (dockRow != null && dockRow.getChildCount() > 0 ? dockRow.getChildAt(0).getId() : View.NO_ID);

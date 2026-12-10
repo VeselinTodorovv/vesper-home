@@ -70,7 +70,7 @@ public class ConfigReceiver extends BroadcastReceiver {
         }
         String xp = intent.getStringExtra("xperience_url");
         if (xp != null) {
-            String norm = PhoneSetup.normalizeLiveTvUrl(xp);
+            String norm = XperienceClient.Parser.normalizeBaseUrl(xp);
             if (norm != null) {
                 ed.putString(U.P_XPERIENCE_URL, norm);
                 ed.putInt(U.P_XPERIENCE_REV, U.prefs(context).getInt(U.P_XPERIENCE_REV, 0) + 1);
