@@ -140,6 +140,15 @@ public final class RefreshRegression {
                 "Xperience URL prepends https:// and strips trailing slash");
         equal(null, XperienceClient.Parser.normalizeBaseUrl("http://insecure.example/manifest.json"),
                 "Xperience URL rejects plain http://");
+        equal("https://xperience-app.com/u/abc",
+                XperienceClient.Parser.normalizeBaseUrl("stremio://xperience-app.com/u/abc/manifest.json"),
+                "Xperience URL converts stremio:// to https://");
+        equal("https://xperience-app.com/u/abc?k=1",
+                XperienceClient.Parser.normalizeBaseUrl("https://xperience-app.com/u/abc/manifest.json?k=1"),
+                "Xperience URL preserves query string when stripping /manifest.json");
+        equal("https://xperience-app.com/u/abc/catalog/Mixed/m1.json?k=1",
+                XperienceClient.Parser.buildEndpointUrl("https://xperience-app.com/u/abc?k=1", "/catalog/Mixed/m1.json"),
+                "buildEndpointUrl appends suffix before query string");
 
         equal("https://cdn.xperience-app.com/covers/default/genres.spy.webp?v=7",
                 XperienceClient.Parser.resolveCoverUrl("https://cdn.xperience-app.com/covers/default/genres.spy.webp?v=7", "genres.spy"),

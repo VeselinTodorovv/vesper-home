@@ -132,16 +132,32 @@ final class XperienceClient {
 
         static String normalizeBaseUrl(String raw) {
             if (raw == null) return "";
-            String v = raw.trim().replaceAll("/+$", "");
-            if (v.toLowerCase(Locale.ROOT).endsWith("/manifest.json")) {
-                v = v.substring(0, v.length() - "/manifest.json".length()).replaceAll("/+$", "");
-            }
+            String v = raw.trim();
             if (v.isEmpty()) return "";
             if (v.matches(".*\\s+.*")) return null;
-            if (v.startsWith("https://")) return v.length() > 8 ? v : null;
-            if (v.startsWith("http://") || v.contains("://")) return null;
-            if (!v.contains(".")) return null;
-            return "https://" + v;
+            if (v.startsWith("stremio://")) v = "https://" + v.substring("stremio://".length());
+            if (v.startsWith("http://") || (v.contains("://") && !v.startsWith("https://"))) return null;
+            if (!v.startsWith("https://")) {
+                if (!v.contains(".")) return null;
+                v = "https://" + v;
+            }
+            if (v.length() <= 8) return null;
+            int q = v.indexOf('?');
+            String pathPart = (q >= 0 ? v.substring(0, q) : v).replaceAll("/+$", "");
+            String queryPart = q >= 0 ? v.substring(q) : "";
+            if (pathPart.toLowerCase(Locale.ROOT).endsWith("/manifest.json")) {
+                pathPart = pathPart.substring(0, pathPart.length() - "/manifest.json".length()).replaceAll("/+$", "");
+            }
+            return pathPart + queryPart;
+        }
+
+        static String buildEndpointUrl(String base, String suffixPath) {
+            if (base == null || base.isEmpty()) return "";
+            int q = base.indexOf('?');
+            if (q >= 0) {
+                return base.substring(0, q).replaceAll("/+$", "") + suffixPath + base.substring(q);
+            }
+            return base.replaceAll("/+$", "") + suffixPath;
         }
 
         private static String cleanOpt(JSONObject o, String key) {
@@ -560,7 +576,7 @@ final class XperienceClient {
                 return memManifest;
             }
         }
-        String url = base + "/manifest.json";
+        String url = Parser.buildEndpointUrl(base, "/manifest.json");
         String body = cachedHttpGet(c, "xp_manifest:" + base, url, MANIFEST_TTL_MS);
         List<ManifestCatalog> parsed = Parser.parseManifestCatalogs(body);
         if (!parsed.isEmpty()) {
@@ -575,9 +591,15 @@ final class XperienceClient {
     }
 
     static List<HomeRow> loadMoodPills(Context c) {
+        String base = baseUrl(c);
         List<ManifestCatalog> manifest = fetchManifest(c);
         ParsedBundle bundle = loadBundle(c);
-        return Parser.resolveMoodPills(manifest, bundle.homeRows);
+        List<HomeRow> pills = Parser.resolveMoodPills(manifest, bundle.homeRows);
+        Log.i(TAG, "loadMoodPills: manifest=" + manifest.size()
+                + " profileRows=" + bundle.homeRows.size()
+                + " resolved=" + pills.size()
+                + " [" + safeUrlShape(base) + "]");
+        return pills;
     }
 
     static List<Nuvio.Item> fetchCatalog(Context c, String type, String catalogId) {
@@ -592,7 +614,7 @@ final class XperienceClient {
             Long at = memCatalogAt.get(key);
             if (hit != null && at != null && now - at < CATALOG_TTL_MS) return hit;
         }
-        String url = base + "/catalog/" + type + "/" + catalogId + ".json";
+        String url = Parser.buildEndpointUrl(base, "/catalog/" + type + "/" + catalogId + ".json");
         String body = cachedHttpGet(c, "xp_cat:" + key, url, CATALOG_TTL_MS);
         List<Nuvio.Item> items = Parser.parseCatalogMetas(body, type);
         if (!items.isEmpty()) {
@@ -769,7 +791,7 @@ final class XperienceClient {
                     continue;
                 }
                 if (code != 200) {
-                    Log.w(TAG, "httpGet failed: HTTP " + code);
+                    Log.w(TAG, "httpGet failed: HTTP " + code + " [" + safeHost(url) + "] (" + safeUrlShape(url) + ")");
                     return null;
                 }
                 try (InputStream in = con.getInputStream()) {
@@ -782,10 +804,40 @@ final class XperienceClient {
             }
             return null;
         } catch (Throwable t) {
-            Log.w(TAG, "httpGet error: " + t.getClass().getSimpleName());
+            Log.w(TAG, "httpGet error: " + t.getClass().getSimpleName() + " [" + safeHost(url) + "]");
             return null;
         } finally {
             if (con != null) con.disconnect();
+        }
+    }
+
+    /** Returns only the host component for safe logging (never path, query, or auth tokens). */
+    private static String safeHost(String url) {
+        try {
+            String h = new URL(url).getHost();
+            return TextUtils.isEmpty(h) ? "unknown-host" : h;
+        } catch (Throwable t) {
+            return "invalid-url";
+        }
+    }
+
+    /** Returns non-secret structural metadata (host, segment count, trailing literal, query flag, length). */
+    private static String safeUrlShape(String url) {
+        if (TextUtils.isEmpty(url)) return "empty";
+        try {
+            URL u = new URL(url);
+            String path = u.getPath() == null ? "" : u.getPath();
+            String[] parts = path.split("/");
+            int segs = 0;
+            String last = "";
+            for (String p : parts) {
+                if (!p.isEmpty()) { segs++; last = p; }
+            }
+            String safeLast = (last.endsWith(".json")) ? "*.json" : ("seg(" + last.length() + ")");
+            return "host=" + safeHost(url) + " segs=" + segs + " last=" + safeLast
+                    + " hasQuery=" + (u.getQuery() != null) + " len=" + url.length();
+        } catch (Throwable t) {
+            return "invalid len=" + url.length();
         }
     }
 

@@ -382,6 +382,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (atmosphere != null) atmosphere.setPaused(true, false);
         stopLivePreview();
         focusVideo.release();
+        // HomeButtonService keeps this process foreground-bound so onTrimMemory(UI_HIDDEN) rarely fires;
+        // drop off-screen memory caches here while keeping attached ImageViews + current HeroWall intact (zero flash).
+        Img.clear();
+        XperienceClient.clearMemCache();
+        liveWallBitmap = null;
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.removeCallbacks(resumeWall);
         U.MAIN.removeCallbacks(trendTick);
@@ -396,6 +401,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        android.util.Log.i("VesperMem", "onTrimMemory level=" + level);
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             // Home is out of sight (4K playback in Nuvio/TizenTube): aggressively shed bitmaps, caches & MediaPlayer.
             focusVideo.release();
