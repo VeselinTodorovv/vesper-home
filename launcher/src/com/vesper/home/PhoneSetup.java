@@ -430,7 +430,7 @@ final class PhoneSetup {
         List<String> errors = new ArrayList<>();
         String extraNote = "";
         List<String> notes = new ArrayList<>();
-        boolean tmdbSaved = false, playlistSaved = false, playlistFailed = false, guideSaved = false, xpSaved = false;
+        boolean tmdbSaved = false, playlistSaved = false, playlistFailed = false, guideSaved = false, xpSaved = false, traktSaved = false;
 
         if (o.has("tmdb")) {
             String v = cleanTmdbKey(o.optString("tmdb", ""));
@@ -465,6 +465,18 @@ final class PhoneSetup {
                     xpSaved = true;
                     xpHostSaved = extractHostOnly(norm);
                     updated.add(xpHostSaved.isEmpty() ? "Xperience URL" : "Xperience URL (" + xpHostSaved + ")");
+                }
+            }
+        }
+        if (o.has("trakt_client_id")) {
+            String raw = o.optString("trakt_client_id", "").trim();
+            if (!raw.isEmpty()) {
+                if (raw.matches(".*\\s+.*") || raw.length() < 16) {
+                    errors.add("Trakt Client ID looks invalid (no spaces, at least 16 characters).");
+                } else {
+                    ed.putString(U.P_TRAKT_CLIENT_ID, raw);
+                    traktSaved = true;
+                    updated.add("Trakt Client ID");
                 }
             }
         }
@@ -602,6 +614,7 @@ final class PhoneSetup {
                 .put("tmdb_saved", tmdbSaved)
                 .put("xp_saved", xpSaved)
                 .put("xp_host", xpHostSaved)
+                .put("trakt_saved", traktSaved)
                 .put("pl_saved", playlistSaved)
                 .put("xmltv_saved", guideSaved));
         if (!errors.isEmpty()) {
@@ -775,6 +788,7 @@ final class PhoneSetup {
         String tmdbHint = maskSecret(p.getString("tmdb_key", ""));
         String xpHost = extractHostOnly(p.getString(U.P_XPERIENCE_URL, ""));
         boolean xpSet = !xpHost.isEmpty();
+        boolean traktSet = !p.getString(U.P_TRAKT_CLIENT_ID, "").trim().isEmpty();
         int xpFolders = 0;
         for (XperienceClient.Collection c : XperienceClient.loadBundle(app).collections) xpFolders += c.folders.size();
         String liveTv = escHtml(p.getString(GuideActivity.P_SRC, ""));
@@ -838,6 +852,8 @@ final class PhoneSetup {
                 + "<button type=button class='ghost filebtn'>Upload Xperience JSON<input id=xpfile type=file accept='.json,application/json' onchange='uploadXp(this.files[0]);this.value=\"\"'></button>"
                 + "<span id=xpst class=hint style='margin:0'>" + (xpFolders > 0 ? "\u2713 " + xpFolders + " folders loaded" : "collections.json or profile.json") + "</span></div>"
                 + "<div id=xpmsg class=msg style='min-height:0'></div>"
+                + "<label>Trakt Client ID (optional — global, no secret needed)<span id=tkb class=ok" + (traktSet ? "" : " style='display:none'") + ">Saved</span></label>"
+                + "<input id=traktid type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false placeholder='" + escHtml(traktSet ? "Paste a new Client ID to replace" : "Paste your Trakt Client ID") + "'>"
                 + "<details" + (advOpen ? " open" : "") + " style='margin-top:14px'><summary>Advanced (Live TV &amp; NextDNS)</summary>"
                 + "<label>Live TV add-on URL (optional)</label>"
                 + "<input id=livetv type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false value='" + liveTv + "' placeholder='your-worker.workers.dev'>"
@@ -894,10 +910,11 @@ final class PhoneSetup {
                 + "const m=document.getElementById('cmsg'),btn=document.getElementById('savebtn');"
                 + "if(btn.disabled)return;btn.disabled=true;btn.style.opacity='.6';"
                 + "m.className='msg';m.textContent='Saving…';"
-                + "const body={tmdb:tmdb.value,weather_city:wcity.value,xperience_url:xpurl.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
+                + "const body={tmdb:tmdb.value,weather_city:wcity.value,xperience_url:xpurl.value,trakt_client_id:traktid.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
                 + "if(pl.value.trim())m.textContent='Checking your playlist on the TV\u2026';"
                 + "try{const r=await fetch(B+'/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
                 + "const d=await r.json();if(d.tmdb_saved)tmdb.value='';if(d.xp_saved){xpurl.value='';if(d.xp_host){xpb.textContent='Saved: '+d.xp_host;xpb.style.display='';xpurl.placeholder='Paste a new link to replace';}}"
+                + "if(d.trakt_saved){traktid.value='';tkb.style.display='';traktid.placeholder='Paste a new Client ID to replace';}"
                 + "if(d.pl_saved)pl.value='';if(d.xmltv_saved)xmltv.value='';plState(d);"
                 + "if(!r.ok){m.className='msg err';m.textContent=d.error||'Failed';return;}"
                 + "if(d.partial){m.className='msg warn';m.textContent=d.warn;return;}"

@@ -217,7 +217,50 @@ public final class RefreshRegression {
         // Secret policy & disabled upstream auto-updater
         truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_URL, false), "Xperience URL excluded from backup by default");
         truth(Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_URL, true), "Xperience URL included when secrets opted in");
-        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_CLIENT_SECRET, false), "Trakt secret excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_CLIENT_ID, false), "Trakt client ID excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_ACCESS, false), "Trakt access token excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_REFRESH, false), "Trakt refresh token excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_EXPIRES, false), "Trakt expires_at excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_USER, false), "Trakt username excluded by default");
+        truth(Backup.Policy.isSecretKey(U.P_TRAKT_ACCESS) && Backup.Policy.isSecretKey(U.P_TRAKT_REFRESH),
+                "Trakt tokens classified as SECRET_KEYS");
+
+        // Phase 1b Milestone 1: Trakt public-client (secret-less) device-code flow & per-profile storage
+        List<String> personal = Arrays.asList(Profiles.PERSONAL_STRINGS);
+        truth(personal.contains(U.P_TRAKT_ACCESS), "trakt_access_token is per-profile");
+        truth(personal.contains(U.P_TRAKT_REFRESH), "trakt_refresh_token is per-profile");
+        truth(personal.contains(U.P_TRAKT_EXPIRES), "trakt_expires_at is per-profile");
+        truth(personal.contains(U.P_TRAKT_USER), "trakt_username is per-profile");
+        truth(!personal.contains(U.P_TRAKT_CLIENT_ID), "trakt_client_id is global, not per-profile");
+
+        String dcJson = TraktClient.Logic.buildDeviceCodeJson("cid-123");
+        truth(dcJson.contains("\"client_id\":\"cid-123\"") && !dcJson.contains("client_secret"),
+                "device/code JSON has client_id and no client_secret");
+        String dtJson = TraktClient.Logic.buildDeviceTokenJson("dcode-9", "cid-123");
+        truth(dtJson.contains("\"code\":\"dcode-9\"") && dtJson.contains("\"client_id\":\"cid-123\"")
+                && !dtJson.contains("client_secret"), "device/token JSON omits client_secret");
+        String rfJson = TraktClient.Logic.buildRefreshJson("rtok-7", "cid-123");
+        truth(rfJson.contains("\"refresh_token\":\"rtok-7\"") && rfJson.contains("\"grant_type\":\"refresh_token\"")
+                && !rfJson.contains("client_secret"), "refresh JSON omits client_secret");
+        String rvJson = TraktClient.Logic.buildRevokeJson("atok-5", "cid-123");
+        truth(rvJson.contains("\"token\":\"atok-5\"") && rvJson.contains("\"client_id\":\"cid-123\"")
+                && !rvJson.contains("client_secret"), "revoke JSON omits client_secret");
+
+        truth(TraktClient.Logic.needsRefresh(0L, 1000L), "zero expiry triggers refresh");
+        truth(TraktClient.Logic.needsRefresh(10_000L, 10_000L), "past expiry triggers refresh");
+        truth(TraktClient.Logic.needsRefresh(1_000_000L, 1_000_000L - TraktClient.REFRESH_MARGIN_MS + 1),
+                "within 5-min margin triggers proactive refresh");
+        truth(!TraktClient.Logic.needsRefresh(1_000_000L, 1_000_000L - TraktClient.REFRESH_MARGIN_MS - 1000),
+                "fresh token does not trigger refresh");
+        equal(1796934677000L, TraktClient.Logic.parseExpiresAt("1796934677000"), "parseExpiresAt parses epoch ms");
+        equal(0L, TraktClient.Logic.parseExpiresAt("bad"), "parseExpiresAt returns 0 on invalid input");
+        equal(1000L + 604800_000L, TraktClient.Logic.computeExpiresAt(1000L, 604800L), "computeExpiresAt adds seconds");
+        equal("ok", TraktClient.Logic.mapPollStatus(200), "200 maps to ok");
+        equal("pending", TraktClient.Logic.mapPollStatus(400), "400 maps to pending");
+        equal("slow_down", TraktClient.Logic.mapPollStatus(429), "429 maps to slow_down");
+        equal("expired", TraktClient.Logic.mapPollStatus(410), "410 maps to expired");
+        equal("denied", TraktClient.Logic.mapPollStatus(418), "418 maps to denied");
+        equal("used", TraktClient.Logic.mapPollStatus(409), "409 maps to used");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_CLIENT_ID, false), "Spotify client ID excluded by default");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_REV, true), "Xperience rev is transient");
         truth(!Updater.UPSTREAM_UPDATES_ENABLED, "upstream KC900 auto-updates disabled in Vesper OS");

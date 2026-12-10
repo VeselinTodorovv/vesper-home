@@ -30,7 +30,10 @@ final class Backup {
             Playlist.P_GUIDE,
             U.P_XPERIENCE_URL,
             U.P_TRAKT_CLIENT_ID,
-            U.P_TRAKT_CLIENT_SECRET,
+            U.P_TRAKT_ACCESS,
+            U.P_TRAKT_REFRESH,
+            U.P_TRAKT_EXPIRES,
+            U.P_TRAKT_USER,
             U.P_SPOTIFY_CLIENT_ID
     ));
 
@@ -172,6 +175,7 @@ final class Backup {
             SharedPreferences sp = Profiles.profilePrefs(c, p.id);
             JSONObject po = new JSONObject();
             for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+                if (!includeSecrets && Policy.isSecretKey(e.getKey())) continue;
                 putTypedValue(po, e.getKey(), e.getValue());
             }
             profStores.put(p.id, po);

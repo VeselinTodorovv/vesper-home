@@ -96,7 +96,10 @@ final class U {
     static final String P_XPERIENCE_URL = "xperience_url";
     static final String P_XPERIENCE_REV = "xperience_rev";
     static final String P_TRAKT_CLIENT_ID = "trakt_client_id";
-    static final String P_TRAKT_CLIENT_SECRET = "trakt_client_secret";
+    static final String P_TRAKT_ACCESS = "trakt_access_token";
+    static final String P_TRAKT_REFRESH = "trakt_refresh_token";
+    static final String P_TRAKT_EXPIRES = "trakt_expires_at";
+    static final String P_TRAKT_USER = "trakt_username";
     static final String P_SPOTIFY_CLIENT_ID = "spotify_client_id";
 
     static final String NUVIO_ARC = "com.nuvio.tv.test";

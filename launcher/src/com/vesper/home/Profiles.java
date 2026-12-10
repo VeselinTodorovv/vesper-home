@@ -36,7 +36,11 @@ final class Profiles {
             U.P_TMDB_LANG,
             "spot_batch_key",
             "spot_cur_keys",
-            "spot_prev_keys"
+            "spot_prev_keys",
+            U.P_TRAKT_ACCESS,
+            U.P_TRAKT_REFRESH,
+            U.P_TRAKT_EXPIRES,
+            U.P_TRAKT_USER
     };
     static final String[] PERSONAL_BOOLEANS = {
             U.P_FY_ON,

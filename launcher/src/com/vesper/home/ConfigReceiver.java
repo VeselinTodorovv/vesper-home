@@ -84,9 +84,9 @@ public class ConfigReceiver extends BroadcastReceiver {
             ed.putString(U.P_TRAKT_CLIENT_ID, tcid.trim());
             changed = true;
         }
-        String tcsec = intent.getStringExtra("trakt_client_secret");
-        if (tcsec != null) {
-            ed.putString(U.P_TRAKT_CLIENT_SECRET, tcsec.trim());
+        boolean forceExpireTrakt = intent.getBooleanExtra("trakt_force_expire", false);
+        if (forceExpireTrakt) {
+            ed.putString(U.P_TRAKT_EXPIRES, "1");
             changed = true;
         }
         String scid = intent.getStringExtra("spotify_client_id");
@@ -95,5 +95,12 @@ public class ConfigReceiver extends BroadcastReceiver {
             changed = true;
         }
         if (changed) ed.apply();
+        if (forceExpireTrakt) {
+            final Context app = context.getApplicationContext();
+            U.IO.execute(() -> {
+                String tok = TraktClient.ensureValidToken(app);
+                Log.i(TAG, "trakt_force_expire refresh " + (tok != null ? "ok" : "failed"));
+            });
+        }
     }
 }

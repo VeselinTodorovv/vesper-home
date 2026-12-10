@@ -432,6 +432,7 @@ public class SettingsActivity extends Activity {
     private boolean isInDetail(View v) { return isDescendantOf(v, detailCol); }
 
     @Override public void onBackPressed() {
+        if (traktOverlay != null) { closeTraktSignIn(); return; }
         if (avatarOverlay != null) { closeAvatarOverlay(); return; }
         if (phoneOverlay != null) { closePhoneSetup(); return; }
         if (glassMenu != null && glassMenu.handleBack()) return;
@@ -446,6 +447,7 @@ public class SettingsActivity extends Activity {
         U.MAIN.removeCallbacks(sayHide);
         closeAvatarOverlay();
         closePhoneSetup();
+        closeTraktSignIn();
         super.onDestroy();
     }
 
@@ -1184,6 +1186,12 @@ public class SettingsActivity extends Activity {
                     String m = PhoneSetup.maskSecret(prefs.getString("tmdb_key", ""));
                     return m.isEmpty() ? "Not set" : m;
                 }, this::editTmdbOnTv);
+        section("TRAKT");
+        Profiles.Profile activeProf = Profiles.active(this);
+        String profLabel = (activeProf != null && Profiles.list(this).size() > 1)
+                ? "Trakt (" + activeProf.name + ")" : "Trakt";
+        action(profLabel, "Sign this profile into Trakt via QR device code (tokens are stored per profile)",
+                this::traktStatusLabel, this::onTraktRowClick);
         section("PLAYERS & WATCH NEXT");
         action("Player app", "Default app for opening titles (Auto, any installed Nuvio fork, or Stremio)",
                 () -> Glyphs.with(Glyphs.appIcon(this, U.playerPkg(this), U.s(15)), playerChoiceLabel()), this::pickPlayerChoice);
@@ -2090,6 +2098,209 @@ public class SettingsActivity extends Activity {
             rf.post(rf::requestFocus);
         } else {
             phoneReturnFocus = null;
+        }
+    }
+
+    // ------------------------------------------------------------------ Trakt Device Code Sign-In (per profile)
+
+    private FrameLayout traktOverlay;
+    private View traktReturnFocus;
+    private int traktPollToken;
+    private Runnable traktPollTick;
+
+    private String traktStatusLabel() {
+        if (!TraktClient.hasClientId(this)) return "Client ID needed";
+        if (TraktClient.isSignedIn(this)) {
+            String u = TraktClient.username(this);
+            return TextUtils.isEmpty(u) ? "Connected" : "@" + u;
+        }
+        return "Connect \u203a";
+    }
+
+    private void onTraktRowClick() {
+        if (!TraktClient.hasClientId(this)) {
+            say("Add your Trakt Client ID in Phone setup (QR) first", Toast.LENGTH_LONG);
+            showPhoneSetup();
+            return;
+        }
+        if (TraktClient.isSignedIn(this)) {
+            String u = TraktClient.username(this);
+            String title = TextUtils.isEmpty(u) ? "Trakt account" : "Trakt \u00b7 @" + u;
+            glassMenu.show(title, new String[] {"Refresh token now", "Disconnect Trakt"}, which -> {
+                final android.content.Context app = getApplicationContext();
+                if (which == 0) {
+                    say("Refreshing Trakt token\u2026", Toast.LENGTH_SHORT);
+                    U.IO.execute(() -> {
+                        boolean ok = TraktClient.refreshNow(app);
+                        if (ok) TraktClient.fetchUsername(app);
+                        U.MAIN.post(() -> {
+                            if (isDestroyed()) return;
+                            refreshAll();
+                            say(ok ? "Trakt token refreshed" : "Couldn't refresh Trakt token", Toast.LENGTH_SHORT);
+                        });
+                    });
+                } else if (which == 1) {
+                    say("Disconnecting Trakt\u2026", Toast.LENGTH_SHORT);
+                    U.IO.execute(() -> {
+                        TraktClient.disconnect(app);
+                        U.MAIN.post(() -> {
+                            if (isDestroyed()) return;
+                            refreshAll();
+                            say("Trakt disconnected", Toast.LENGTH_SHORT);
+                        });
+                    });
+                }
+            });
+            return;
+        }
+        showTraktSignIn();
+    }
+
+    private void showTraktSignIn() {
+        closeTraktSignIn();
+        final int tok = ++traktPollToken;
+        traktReturnFocus = getCurrentFocus();
+        for (int i = 0; i < rootView.getChildCount(); i++) {
+            View ch = rootView.getChildAt(i);
+            if (ch instanceof ViewGroup) ((ViewGroup) ch).setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
+
+        final FrameLayout ov = new FrameLayout(this);
+        ov.setBackgroundColor(0xB805070C);
+        ov.setClickable(true);
+        ov.setOnClickListener(v -> closeTraktSignIn());
+
+        LinearLayout card = U.col(this);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(V.dp(26), V.dp(22), V.dp(26), V.dp(22));
+        GradientDrawable cardBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[] {0xF2161B28, 0xF20C0F18});
+        cardBg.setCornerRadius(V.dpf(22));
+        cardBg.setStroke(Math.max(1, V.dp(1)), 0x45FFFFFF);
+        card.setBackground(cardBg);
+
+        Profiles.Profile activeProf = Profiles.active(this);
+        String heading = (activeProf != null && Profiles.list(this).size() > 1)
+                ? "Sign in to Trakt (" + activeProf.name + ")" : "Sign in to Trakt";
+        TextView title = V.text(this, heading, 15f, 700, V.TEXT);
+        card.addView(title, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 4));
+        TextView sub = V.text(this, "Scan the QR code or open the link below on your phone, then enter this code",
+                10.5f, 400, U.alpha(V.TEXT, 0.75f));
+        sub.setGravity(Gravity.CENTER);
+        card.addView(sub, U.llp(U.MATCH, U.WRAP, 0, 0, 0, 14));
+
+        final FrameLayout qrWrap = new FrameLayout(this);
+        qrWrap.setPadding(V.dp(10), V.dp(10), V.dp(10), V.dp(10));
+        qrWrap.setBackground(V.shape(0xFFFFFFFF, 14, 0));
+        final ImageView qrImg = new ImageView(this);
+        qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrWrap.addView(qrImg, new FrameLayout.LayoutParams(V.dp(160), V.dp(160)));
+        qrWrap.setVisibility(View.INVISIBLE);
+        card.addView(qrWrap, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 10));
+
+        final TextView codeView = V.text(this, "\u2026", 24f, 800, 0xFFFFFFFF);
+        codeView.setLetterSpacing(0.18f);
+        card.addView(codeView, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 4));
+
+        final TextView urlView = V.text(this, "", 10.5f, 600, accent);
+        urlView.setSingleLine(true);
+        card.addView(urlView, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 6));
+
+        final TextView statusView = V.text(this, "Requesting activation code from Trakt\u2026",
+                10f, 400, U.alpha(V.TEXT, 0.72f));
+        statusView.setGravity(Gravity.CENTER);
+        card.addView(statusView, U.llp(U.MATCH, U.WRAP, 0, 0, 0, 14));
+
+        TextView cancelBtn = modalButton("Cancel", this::closeTraktSignIn);
+        card.addView(cancelBtn, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 0));
+
+        ov.addView(card, U.flp(V.dp(370), U.WRAP, Gravity.CENTER));
+        rootView.addView(ov, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        traktOverlay = ov;
+        cancelBtn.post(cancelBtn::requestFocus);
+
+        final android.content.Context app = getApplicationContext();
+        U.IO.execute(() -> {
+            final TraktClient.DeviceCode dc = TraktClient.requestDeviceCode(app);
+            U.MAIN.post(() -> {
+                if (tok != traktPollToken || traktOverlay == null || isDestroyed()) return;
+                if (dc == null) {
+                    codeView.setText("Error");
+                    statusView.setText("Couldn't reach Trakt. Check your Client ID and internet connection.");
+                    return;
+                }
+                try {
+                    qrImg.setImageBitmap(QrCode.toBitmap(dc.verificationUrl, V.dp(168)));
+                    qrWrap.setVisibility(View.VISIBLE);
+                } catch (Throwable ignored) {}
+                codeView.setText(dc.userCode);
+                urlView.setText(dc.verificationUrl);
+                statusView.setText("Waiting for Trakt sign-in\u2026");
+
+                final long deadlineMs = System.currentTimeMillis() + dc.expiresIn * 1000L;
+                final int[] intervalSec = {Math.max(5, dc.interval)};
+                final Runnable[] poller = new Runnable[1];
+                poller[0] = () -> {
+                    if (tok != traktPollToken || traktOverlay == null || isDestroyed()) return;
+                    if (System.currentTimeMillis() >= deadlineMs) {
+                        statusView.setText("Code expired. Press Cancel and try again.");
+                        return;
+                    }
+                    U.IO.execute(() -> {
+                        final TraktClient.PollResult pr = TraktClient.pollDeviceToken(app, dc.deviceCode);
+                        U.MAIN.post(() -> {
+                            if (tok != traktPollToken || traktOverlay == null || isDestroyed()) return;
+                            if ("ok".equals(pr.status)) {
+                                String label = TextUtils.isEmpty(pr.username) ? "Connected!" : "Signed in as @" + pr.username;
+                                statusView.setText("\u2713  " + label);
+                                refreshAll();
+                                say("Trakt " + label, Toast.LENGTH_SHORT);
+                                U.MAIN.postDelayed(() -> {
+                                    if (tok == traktPollToken) closeTraktSignIn();
+                                }, 1400);
+                            } else if ("pending".equals(pr.status)) {
+                                traktPollTick = poller[0];
+                                U.MAIN.postDelayed(poller[0], intervalSec[0] * 1000L);
+                            } else if ("slow_down".equals(pr.status)) {
+                                intervalSec[0] += 5;
+                                traktPollTick = poller[0];
+                                U.MAIN.postDelayed(poller[0], intervalSec[0] * 1000L);
+                            } else if ("denied".equals(pr.status)) {
+                                statusView.setText("Sign-in was cancelled on Trakt.");
+                            } else if ("expired".equals(pr.status)) {
+                                statusView.setText("Code expired. Press Cancel and try again.");
+                            } else {
+                                statusView.setText("Trakt sign-in failed (" + pr.status + "). Try again.");
+                            }
+                        });
+                    });
+                };
+                traktPollTick = poller[0];
+                U.MAIN.postDelayed(poller[0], intervalSec[0] * 1000L);
+            });
+        });
+    }
+
+    private void closeTraktSignIn() {
+        traktPollToken++;
+        if (traktPollTick != null) {
+            U.MAIN.removeCallbacks(traktPollTick);
+            traktPollTick = null;
+        }
+        if (traktOverlay != null) {
+            if (traktOverlay.getParent() == rootView) rootView.removeView(traktOverlay);
+            traktOverlay = null;
+            for (int i = 0; i < rootView.getChildCount(); i++) {
+                View ch = rootView.getChildAt(i);
+                if (ch instanceof ViewGroup) ((ViewGroup) ch).setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            }
+        }
+        if (traktReturnFocus != null && traktReturnFocus.isAttachedToWindow()) {
+            final View rf = traktReturnFocus;
+            traktReturnFocus = null;
+            rf.post(rf::requestFocus);
+        } else {
+            traktReturnFocus = null;
         }
     }
 
