@@ -68,6 +68,32 @@ public class ConfigReceiver extends BroadcastReceiver {
             for (String raw : dk.split(",")) pkgs.add(raw.trim());
             Apps.saveDock(context, pkgs); // keeps valid package names, at most Apps.DOCK_MAX
         }
+        String xp = intent.getStringExtra("xperience_url");
+        if (xp != null) {
+            String norm = PhoneSetup.normalizeLiveTvUrl(xp);
+            if (norm != null) {
+                ed.putString(U.P_XPERIENCE_URL, norm);
+                ed.putInt(U.P_XPERIENCE_REV, U.prefs(context).getInt(U.P_XPERIENCE_REV, 0) + 1);
+                changed = true;
+            } else {
+                Log.w(TAG, "Ignored non-HTTPS xperience_url");
+            }
+        }
+        String tcid = intent.getStringExtra("trakt_client_id");
+        if (tcid != null) {
+            ed.putString(U.P_TRAKT_CLIENT_ID, tcid.trim());
+            changed = true;
+        }
+        String tcsec = intent.getStringExtra("trakt_client_secret");
+        if (tcsec != null) {
+            ed.putString(U.P_TRAKT_CLIENT_SECRET, tcsec.trim());
+            changed = true;
+        }
+        String scid = intent.getStringExtra("spotify_client_id");
+        if (scid != null) {
+            ed.putString(U.P_SPOTIFY_CLIENT_ID, scid.trim());
+            changed = true;
+        }
         if (changed) ed.apply();
     }
 }

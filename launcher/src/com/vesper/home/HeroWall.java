@@ -159,6 +159,22 @@ final class HeroWall extends FrameLayout implements Glass.Source {
         if (driftView != null) post(driftTick);
     }
 
+    /** Drops full-screen backdrop bitmaps when backgrounded to keep background PSS low on 2 GB TV boxes. */
+    void releaseBitmaps() {
+        showGen++;
+        pause();
+        currentBitmap = null;
+        driftView = null;
+        front = -1;
+        for (ImageView v : iv) {
+            if (v == null) continue;
+            v.animate().cancel();
+            v.setAlpha(0f);
+            v.setImageDrawable(null);
+        }
+        if (fallback != null) fallback.setVisibility(View.VISIBLE);
+    }
+
     @Override
     public boolean capture(Bitmap dst, Canvas canvas) {
         if (getWidth() == 0) return false;

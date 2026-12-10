@@ -34,6 +34,10 @@ if not "%TMDB_KEY%"=="" set X=%X% --es tmdb "%TMDB_KEY%"
 if not "%LIVETV%"=="" set X=%X% --es livetv "%LIVETV%"
 if not "%NEXTDNS_ID%"=="" set X=%X% --es nextdns_id "%NEXTDNS_ID%"
 if not "%NEXTDNS_KEY%"=="" set X=%X% --es nextdns_key "%NEXTDNS_KEY%"
+if not "%XPERIENCE_URL%"=="" set X=%X% --es xperience_url "%XPERIENCE_URL%"
+if not "%TRAKT_CLIENT_ID%"=="" set X=%X% --es trakt_client_id "%TRAKT_CLIENT_ID%"
+if not "%TRAKT_CLIENT_SECRET%"=="" set X=%X% --es trakt_client_secret "%TRAKT_CLIENT_SECRET%"
+if not "%SPOTIFY_CLIENT_ID%"=="" set X=%X% --es spotify_client_id "%SPOTIFY_CLIENT_ID%"
 if not "%X%"=="" "%ADB%" -s %IP% shell am broadcast -n %P%/.ConfigReceiver %X% >nul
 "%ADB%" -s %IP% shell am start -a android.intent.action.MAIN -c android.intent.category.HOME -p %P% >nul
 echo Done. Press Home on the remote.

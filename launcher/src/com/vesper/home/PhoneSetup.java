@@ -295,6 +295,15 @@ final class PhoneSetup {
                 } catch (Throwable t) {
                     sendJson(out, 500, "{\"error\":\"Could not create backup\"}");
                 }
+            } else if ("POST".equals(method) && "/xperience-collections".equals(sub)) {
+                byte[] body = readBody(in, contentLen);
+                int folders = XperienceClient.saveCollectionsJson(app, new String(body, StandardCharsets.UTF_8));
+                if (folders >= 0) {
+                    emit("Uploaded Xperience collections (" + folders + " folders)");
+                    sendJson(out, 200, "{\"ok\":true,\"note\":" + JSONObject.quote("Saved Xperience collections (" + folders + " folders). Press Done on your TV.") + "}");
+                } else {
+                    sendJson(out, 400, "{\"error\":\"Could not read Xperience collections or profile JSON\"}");
+                }
             } else if ("POST".equals(method) && "/restore".equals(sub)) {
                 byte[] body = readBody(in, contentLen);
                 try {
@@ -398,7 +407,7 @@ final class PhoneSetup {
         List<String> errors = new ArrayList<>();
         String extraNote = "";
         List<String> notes = new ArrayList<>();
-        boolean tmdbSaved = false, playlistSaved = false, playlistFailed = false, guideSaved = false;
+        boolean tmdbSaved = false, playlistSaved = false, playlistFailed = false, guideSaved = false, xpSaved = false;
 
         if (o.has("tmdb")) {
             String v = cleanTmdbKey(o.optString("tmdb", ""));
@@ -416,6 +425,21 @@ final class PhoneSetup {
                         updated.add(code == 200 ? "TMDB key (verified)" : "TMDB key");
                         if (code == 0) extraNote = " (couldn't reach TMDB right now to verify)";
                     }
+                }
+            }
+        }
+        if (o.has("xperience_url")) {
+            String raw = o.optString("xperience_url", "").trim();
+            if (!raw.isEmpty()) {
+                String norm = XperienceClient.Parser.normalizeBaseUrl(raw);
+                if (norm == null) {
+                    errors.add("Xperience add-on URL must be a valid https:// address.");
+                } else {
+                    ed.putString(U.P_XPERIENCE_URL, norm);
+                    ed.putInt(U.P_XPERIENCE_REV, prefs.getInt(U.P_XPERIENCE_REV, 0) + 1);
+                    XperienceClient.clearMemCache();
+                    xpSaved = true;
+                    updated.add("Xperience URL");
                 }
             }
         }
@@ -551,6 +575,7 @@ final class PhoneSetup {
                 .put("ok", true)
                 .put("saved", changeCount)
                 .put("tmdb_saved", tmdbSaved)
+                .put("xp_saved", xpSaved)
                 .put("pl_saved", playlistSaved)
                 .put("xmltv_saved", guideSaved));
         if (!errors.isEmpty()) {
@@ -722,6 +747,9 @@ final class PhoneSetup {
     private String buildPage() {
         SharedPreferences p = U.prefs(app);
         String tmdbHint = maskSecret(p.getString("tmdb_key", ""));
+        String xpHint = maskSecret(p.getString(U.P_XPERIENCE_URL, ""));
+        int xpFolders = 0;
+        for (XperienceClient.Collection c : XperienceClient.loadBundle(app).collections) xpFolders += c.folders.size();
         String liveTv = escHtml(p.getString(GuideActivity.P_SRC, ""));
         String nextId = escHtml(p.getString("nextdns_id", ""));
         String weatherCity = p.getBoolean("wx_manual", false) ? escHtml(p.getString("wx_city", "")) : "";
@@ -776,6 +804,12 @@ final class PhoneSetup {
                 + "</ol></details>"
                 + "<label>Weather city (optional — leave blank for automatic)</label>"
                 + "<input id=wcity type=text autocomplete=off autocorrect=off spellcheck=false value='" + weatherCity + "' placeholder='e.g. Ghent, Belgium or Austin, TX'>"
+                + "<label>Xperience add-on URL (optional — /manifest.json auto-stripped)</label>"
+                + "<input id=xpurl type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false placeholder='" + escHtml(xpHint.isEmpty() ? "https://…/manifest.json" : xpHint + " — paste new to replace") + "'>"
+                + "<div style='margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap'>"
+                + "<button type=button class='ghost filebtn'>Upload Xperience JSON<input id=xpfile type=file accept='.json,application/json' onchange='uploadXp(this.files[0]);this.value=\"\"'></button>"
+                + "<span id=xpst class=hint style='margin:0'>" + (xpFolders > 0 ? "\u2713 " + xpFolders + " folders loaded" : "collections.json or profile.json") + "</span></div>"
+                + "<div id=xpmsg class=msg style='min-height:0'></div>"
                 + "<details" + (advOpen ? " open" : "") + " style='margin-top:14px'><summary>Advanced (Live TV &amp; NextDNS)</summary>"
                 + "<label>Live TV add-on URL (optional)</label>"
                 + "<input id=livetv type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false value='" + liveTv + "' placeholder='your-worker.workers.dev'>"
@@ -832,10 +866,10 @@ final class PhoneSetup {
                 + "const m=document.getElementById('cmsg'),btn=document.getElementById('savebtn');"
                 + "if(btn.disabled)return;btn.disabled=true;btn.style.opacity='.6';"
                 + "m.className='msg';m.textContent='Saving…';"
-                + "const body={tmdb:tmdb.value,weather_city:wcity.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
+                + "const body={tmdb:tmdb.value,weather_city:wcity.value,xperience_url:xpurl.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
                 + "if(pl.value.trim())m.textContent='Checking your playlist on the TV\u2026';"
                 + "try{const r=await fetch(B+'/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
-                + "const d=await r.json();if(d.tmdb_saved)tmdb.value='';"
+                + "const d=await r.json();if(d.tmdb_saved)tmdb.value='';if(d.xp_saved)xpurl.value='';"
                 + "if(d.pl_saved)pl.value='';if(d.xmltv_saved)xmltv.value='';plState(d);"
                 + "if(!r.ok){m.className='msg err';m.textContent=d.error||'Failed';return;}"
                 + "if(d.partial){m.className='msg warn';m.textContent=d.warn;return;}"
@@ -921,6 +955,10 @@ final class PhoneSetup {
                 + "const d=await r.json();if(!r.ok){m.className='msg err';m.textContent=d.error||'Restore failed';return;}"
                 + "m.textContent=d.note||'Restored! Press Done on your TV.';loadProfiles();}"
                 + "catch(e){m.className='msg err';m.textContent='Could not restore backup';}}"
+                + "async function uploadXp(file){if(!file)return;const m=document.getElementById('xpmsg');m.className='msg';m.textContent='Uploading Xperience JSON\u2026';"
+                + "try{const txt=await file.text();const r=await fetch(B+'/xperience-collections',{method:'POST',headers:{'Content-Type':'application/json'},body:txt});"
+                + "const d=await r.json();if(!r.ok){m.className='msg err';m.textContent=d.error||'Upload failed';return;}"
+                + "m.textContent=d.note||'Uploaded!';document.getElementById('xpst').textContent='\u2713 Saved';}catch(e){m.className='msg err';m.textContent='Upload failed';}}"
                 + "pl.addEventListener('input',guideField);loadProfiles();loadApps();</script></body></html>";
     }
 

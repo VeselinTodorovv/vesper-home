@@ -36,6 +36,7 @@ public class ServiceActivity extends Activity {
     }
 
     private Streaming.Service svc;
+    private XperienceClient.Folder xpFolder;
     private FrameLayout root;
     private HeroWall wall;
     private Shade shade;
@@ -55,7 +56,16 @@ public class ServiceActivity extends Activity {
         super.onCreate(b);
         U.init(this);
         V.init(this);
-        svc = Streaming.find(getIntent().getStringExtra("service"));
+        String xpFolderId = getIntent().getStringExtra("xperience_folder");
+        if (!TextUtils.isEmpty(xpFolderId)) {
+            xpFolder = XperienceClient.findFolder(this, xpFolderId);
+        }
+        svc = xpFolder == null ? Streaming.find(getIntent().getStringExtra("service")) : null;
+        final String displayName = xpFolder != null ? xpFolder.title : svc.name;
+        final String coverUrl = xpFolder != null ? xpFolder.coverUrl : svc.cover;
+        final String heroUrl = xpFolder != null ? xpFolder.heroBackdropUrl : svc.hero;
+        final String logoUrl = xpFolder != null ? xpFolder.titleLogoUrl : svc.logo;
+        final int coverColor = xpFolder != null ? 0xFF1A2030 : svc.color;
 
         root = new FrameLayout(this);
         root.setBackgroundColor(V.BG);
@@ -89,12 +99,12 @@ public class ServiceActivity extends Activity {
 
         final ImageView cover = new ImageView(this);
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        cover.setBackground(V.shape(svc.color, 6, 0));
+        cover.setBackground(V.shape(coverColor, 6, 0));
         cover.setClipToOutline(true);
         badge.addView(cover, new LinearLayout.LayoutParams(V.dp(34), V.dp(20)));
-        Img.load(this, svc.cover, V.dp(46), bm -> { if (bm != null) cover.setImageBitmap(bm); });
+        if (!TextUtils.isEmpty(coverUrl)) Img.load(this, coverUrl, V.dp(46), bm -> { if (bm != null) cover.setImageBitmap(bm); });
 
-        TextView svcName = V.text(this, svc.name, 11.5f, 700, V.TEXT);
+        TextView svcName = V.text(this, displayName, 11.5f, 700, V.TEXT);
         svcName.setShadowLayer(V.dpf(4), 0, V.dpf(1), 0x80000000);
         badge.addView(svcName, lpm(U.WRAP, U.WRAP, 9, 0, 0, 0));
 
@@ -153,7 +163,7 @@ public class ServiceActivity extends Activity {
         sp.topMargin = V.dp(TOP_H);
         root.addView(scroll, sp);
 
-        status = V.dim(V.text(this, "Loading " + svc.name + "\u2026", 11, 500, V.TEXT), 0.7f);
+        status = V.dim(V.text(this, "Loading " + displayName + "\u2026", 11, 500, V.TEXT), 0.7f);
         FrameLayout.LayoutParams stp = U.flp(U.WRAP, U.WRAP, Gravity.TOP | Gravity.START);
         stp.leftMargin = V.dp(EDGE);
         stp.topMargin = V.dp(TOP_H + 20);
@@ -167,29 +177,51 @@ public class ServiceActivity extends Activity {
         setContentView(root);
         V.unclipAll(grid);
 
-        // Start on the service's own backdrop and logo
-        kicker.setText("Streaming on Nuvio");
-        titleText.setText(svc.name);
-        Img.load(this, svc.hero, HomeActivity.WALL_W, bm -> { if (bm != null && shown < 0) showBack(bm); });
-        if (svc.logo != null) Img.load(this, svc.logo, V.dp(340), bm -> {
+        // Start on the service's or Xperience folder's own backdrop and logo
+        kicker.setText(xpFolder != null ? "Xperience Collection" : "Streaming on Nuvio");
+        titleText.setText(displayName);
+        if (!TextUtils.isEmpty(heroUrl)) Img.load(this, heroUrl, HomeActivity.WALL_W, bm -> { if (bm != null && shown < 0) showBack(bm); });
+        if (!TextUtils.isEmpty(logoUrl)) Img.load(this, logoUrl, V.dp(340), bm -> {
             if (bm != null && shown < 0) { titleLogo.setImageBitmap(bm); titleLogo.setVisibility(View.VISIBLE); titleText.setVisibility(View.GONE); }
         });
-        Streaming.load(this, svc.key, rs -> {
-            List<Nuvio.Item> list = new ArrayList<>();
-            for (Streaming.Row r : rs) list.addAll(r.items);
-            items = list;
-            rows = rs;
-            if (list.isEmpty()) {
-                status.setText("Couldn't load " + svc.name + " right now. Check the internet connection.");
-                return;
-            }
-            status.setVisibility(View.GONE);
-            String fb = Streaming.fallbackRegion(svc.key);
-            String noKey = Streaming.regionNeedsKey(this);
-            if (!TextUtils.isEmpty(fb)) badgeSub.setText(fb + " catalog");
-            else if (noKey != null) badgeSub.setText("TMDB key needed for " + noKey);
-            buildGrid();
-        });
+        if (xpFolder != null) {
+            final Context app = getApplicationContext();
+            U.IO.execute(() -> {
+                final List<Streaming.Row> rs = XperienceClient.loadFolderRows(app, xpFolder);
+                U.MAIN.post(() -> {
+                    if (isDestroyed()) return;
+                    List<Nuvio.Item> list = new ArrayList<>();
+                    for (Streaming.Row r : rs) list.addAll(r.items);
+                    items = list;
+                    rows = rs;
+                    if (list.isEmpty()) {
+                        status.setText(TextUtils.isEmpty(XperienceClient.baseUrl(this))
+                                ? "Add your Xperience URL in Phone setup (QR) to load " + displayName + "."
+                                : "Couldn't load " + displayName + " right now.");
+                        return;
+                    }
+                    status.setVisibility(View.GONE);
+                    buildGrid();
+                });
+            });
+        } else {
+            Streaming.load(this, svc.key, rs -> {
+                List<Nuvio.Item> list = new ArrayList<>();
+                for (Streaming.Row r : rs) list.addAll(r.items);
+                items = list;
+                rows = rs;
+                if (list.isEmpty()) {
+                    status.setText("Couldn't load " + svc.name + " right now. Check the internet connection.");
+                    return;
+                }
+                status.setVisibility(View.GONE);
+                String fb = Streaming.fallbackRegion(svc.key);
+                String noKey = Streaming.regionNeedsKey(this);
+                if (!TextUtils.isEmpty(fb)) badgeSub.setText(fb + " catalog");
+                else if (noKey != null) badgeSub.setText("TMDB key needed for " + noKey);
+                buildGrid();
+            });
+        }
     }
 
     @Override public void onBackPressed() {
@@ -213,7 +245,10 @@ public class ServiceActivity extends Activity {
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_UI_HIDDEN) Img.clear();
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            Img.clear();
+            if (wall != null) wall.releaseBitmaps();
+        }
     }
 
     private LinearLayout.LayoutParams lpm(int w, int h, float l, float t, float r, float b) {

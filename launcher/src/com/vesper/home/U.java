@@ -93,6 +93,11 @@ final class U {
     static final String P_PROFILE_WAKE = "profile_wake";
     static final String P_CW_OWNERS = "cw_owners_v1";
     static final String P_CW_SEEN = "cw_seen_v1";
+    static final String P_XPERIENCE_URL = "xperience_url";
+    static final String P_XPERIENCE_REV = "xperience_rev";
+    static final String P_TRAKT_CLIENT_ID = "trakt_client_id";
+    static final String P_TRAKT_CLIENT_SECRET = "trakt_client_secret";
+    static final String P_SPOTIFY_CLIENT_ID = "spotify_client_id";
 
     static final String NUVIO_ARC = "com.nuvio.tv.test";
     static final String NUVIO_STD = "com.nuvio.tv";

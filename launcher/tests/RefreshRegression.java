@@ -126,7 +126,85 @@ public final class RefreshRegression {
         regionChecks();
         profilesChecks();
         profileHardeningChecks();
+        xperienceChecks();
         System.out.println("PASS: " + checks + " refresh regression checks");
+    }
+
+    /** Phase 1a: Xperience URL/cover/focus-video resolution, home_order, mood pills, secrets & upstream updater disable. */
+    private static void xperienceChecks() {
+        equal("https://xperience-app.com/u/abc",
+                XperienceClient.Parser.normalizeBaseUrl("https://xperience-app.com/u/abc/manifest.json"),
+                "Xperience URL strips trailing /manifest.json");
+        equal("https://xperience-app.com/u/abc",
+                XperienceClient.Parser.normalizeBaseUrl("xperience-app.com/u/abc/manifest.json/"),
+                "Xperience URL prepends https:// and strips trailing slash");
+        equal(null, XperienceClient.Parser.normalizeBaseUrl("http://insecure.example/manifest.json"),
+                "Xperience URL rejects plain http://");
+
+        equal("https://cdn.xperience-app.com/covers/default/genres.spy.webp?v=7",
+                XperienceClient.Parser.resolveCoverUrl("https://cdn.xperience-app.com/covers/default/genres.spy.webp?v=7", "genres.spy"),
+                "cover resolution prefers explicit coverImageUrl");
+        equal("https://cdn.xperience-app.com/covers/default/streaming_services.netflix.webp",
+                XperienceClient.Parser.resolveCoverUrl(null, "streaming_services.netflix"),
+                "cover resolution falls back to defaultCoverSlug CDN URL");
+
+        equal("https://cdn.xperience-app.com/covers/default/film_collections.batman.focus.mp4?v=7",
+                XperienceClient.Parser.resolveFocusVideoUrl(
+                        "https://cdn.xperience-app.com/covers/default/film_collections.batman.focus.mp4?v=7",
+                        "https://cdn.xperience-app.com/covers/default/film_collections.batman.focus.gif?v=7", false),
+                "focus video prefers explicit focusVideoUrl");
+        equal("https://cdn.xperience-app.com/covers/default/film_collections.matrix.focus.mp4?v=7",
+                XperienceClient.Parser.resolveFocusVideoUrl(null,
+                        "https://cdn.xperience-app.com/covers/default/film_collections.matrix.focus.gif?v=7", true),
+                "profile schema derives .focus.mp4 from focusGifUrl when focusGifEnabled is true");
+        equal(null,
+                XperienceClient.Parser.resolveFocusVideoUrl(null,
+                        "https://cdn.xperience-app.com/covers/default/streaming_services.netflix.focus.gif?v=7", false),
+                "profile schema ignores focusGifUrl when focusGifEnabled is false");
+
+        // Collection ordering: profile home_order wins; otherwise Streaming -> Genres -> Film Collections -> Runtime
+        List<XperienceClient.Collection> rawCols = Arrays.asList(
+                new XperienceClient.Collection("c_gen", "Genres", "FOLLOW_LAYOUT", java.util.Collections.emptyList()),
+                new XperienceClient.Collection("c_run", "Runtime", "TABBED_GRID", java.util.Collections.emptyList()),
+                new XperienceClient.Collection("c_str", "Streaming", "FOLLOW_LAYOUT", java.util.Collections.emptyList()),
+                new XperienceClient.Collection("c_flm", "Film Collections", "FOLLOW_LAYOUT", java.util.Collections.emptyList()),
+                new XperienceClient.Collection("c_ext", "Custom Extra", "FOLLOW_LAYOUT", java.util.Collections.emptyList())
+        );
+        List<XperienceClient.Collection> defOrdered = XperienceClient.Parser.orderCollections(rawCols, null);
+        equal("Streaming", defOrdered.get(0).title, "default collection order puts Streaming first");
+        equal("Genres", defOrdered.get(1).title, "default collection order puts Genres second");
+        equal("Film Collections", defOrdered.get(2).title, "default collection order puts Film Collections third");
+        equal("Runtime", defOrdered.get(3).title, "default collection order puts Runtime fourth");
+        equal("Custom Extra", defOrdered.get(4).title, "extra future collections are preserved dynamically");
+
+        List<XperienceClient.Collection> profOrdered = XperienceClient.Parser.orderCollections(
+                rawCols, Arrays.asList("c_flm", "c_str", "c_gen", "c_run"));
+        equal("Film Collections", profOrdered.get(0).title, "profile home_order overrides default collection order");
+
+        // Mood Picker resolution preserves manifest's exact mixed type for merged_* catalogs
+        List<XperienceClient.ManifestCatalog> manifest = Arrays.asList(
+                new XperienceClient.ManifestCatalog("other", "merged_1a447a7b", "Trending"),
+                new XperienceClient.ManifestCatalog("movie", "ai_catalog_8fe927c8_movies", "AI Hooked"),
+                new XperienceClient.ManifestCatalog("movie", "genre_action_movies", "Action")
+        );
+        List<XperienceClient.HomeRow> profileRows = Arrays.asList(
+                new XperienceClient.HomeRow("merged_1a447a7b", "", "Trending Right Now"),
+                new XperienceClient.HomeRow("ai_catalog_8fe927c8_movies", "", "Hooked in 10 Minutes")
+        );
+        List<XperienceClient.HomeRow> resolved = XperienceClient.Parser.resolveMoodPills(manifest, profileRows);
+        equal(2, resolved.size(), "resolveMoodPills matches enabled home_rows against manifest");
+        equal("other", resolved.get(0).type, "merged catalog uses exact type from manifest.json");
+        equal("Trending Right Now", resolved.get(0).name, "mood pill keeps profile custom_name");
+        List<XperienceClient.HomeRow> manifestOnly = XperienceClient.Parser.resolveMoodPills(manifest, null);
+        equal(2, manifestOnly.size(), "manifest-only mood pills skip genre_* sub-catalogs");
+
+        // Secret policy & disabled upstream auto-updater
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_URL, false), "Xperience URL excluded from backup by default");
+        truth(Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_URL, true), "Xperience URL included when secrets opted in");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_TRAKT_CLIENT_SECRET, false), "Trakt secret excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_CLIENT_ID, false), "Spotify client ID excluded by default");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_REV, true), "Xperience rev is transient");
+        truth(!Updater.UPSTREAM_UPDATES_ENABLED, "upstream KC900 auto-updates disabled in Vesper OS");
     }
 
     /** v1.4.0: profiles model, migration, 24 avatars, and per-profile Continue watching ownership. */

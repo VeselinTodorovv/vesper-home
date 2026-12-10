@@ -111,7 +111,15 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private final List<View> topBarBtns = new ArrayList<>();
 
     // rows & Cinema Dock
-    private LinearLayout cwBlock, cwRow, wlBlock, wlRow, svcRow, appsRow;
+    private LinearLayout cwBlock, cwRow, wlBlock, wlRow, svcBlock, svcRow, appsRow;
+    private LinearLayout xpMoodBlock, xpMoodRow, xpMoodPosterRow, xpCollectionsBox;
+    private android.widget.ScrollView shelvesScroll;
+    private final List<LinearLayout> xpCollectionRows = new ArrayList<>();
+    private final List<XperienceClient.HomeRow> xpMoods = new ArrayList<>();
+    private int xpMoodIdx = 0;
+    private int xpMoodLoadToken;
+    private final FocusVideoPlayer focusVideo = new FocusVideoPlayer();
+    private boolean wallCleared;
     /** The Watchlist shelf's heading, and whether it is showing For you right now (the switch tile flips it). */
     private TextView wlTitle, wlExtra;
     private boolean wlOnFy;
@@ -292,7 +300,20 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         updateClock();
         updateEvening(false);
         updateSleepChip();
-        if (wall != null) { wall.resume(); Glass.setSource(wall); Glass.start(); }
+        if (wall != null) {
+            wall.resume();
+            Glass.setSource(wall);
+            Glass.start();
+            if (wallCleared && !TextUtils.isEmpty(lastArt)) {
+                wallCleared = false;
+                final String restoreUrl = lastArt;
+                final Context app = getApplicationContext();
+                U.IMG.execute(() -> {
+                    final Bitmap bm = Img.loadSync(app, restoreUrl, WALL_W);
+                    if (bm != null) U.MAIN.post(() -> { if (started && wall != null && !wall.hasImage()) wall.show(bm); });
+                });
+            }
+        }
         updateAtmosphere();
         if (!hasStartedOnce) {
             hasStartedOnce = true;
@@ -300,6 +321,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             loadNuvio();
             loadTrending();
             loadLiveNow(false);
+            loadXperience();
         } else {
             // Returning from a film or app: let the cached Home frame paint immediately, then stagger refreshes.
             U.MAIN.postDelayed(staggerNuvio, 240);
@@ -348,6 +370,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         U.MAIN.removeCallbacks(wakePicker);
         HomeButtonService.noteHomeInFront(this, false);
         stopLivePreview();
+        focusVideo.release();
         stopDockMove(); // leaving Home ends moving an app
         if (searchSheet != null) searchSheet.stopVoiceListening();
     }
@@ -358,6 +381,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (wall != null) wall.pause();
         if (atmosphere != null) atmosphere.setPaused(true, false);
         stopLivePreview();
+        focusVideo.release();
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.removeCallbacks(resumeWall);
         U.MAIN.removeCallbacks(trendTick);
@@ -373,13 +397,21 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            // Home is out of sight (a film is playing): hand back cached pictures.
+            // Home is out of sight (4K playback in Nuvio/TizenTube): aggressively shed bitmaps, caches & MediaPlayer.
+            focusVideo.release();
             Img.clear();
+            XperienceClient.clearMemCache();
+            liveWallBitmap = null;
+            if (wall != null) {
+                wall.releaseBitmaps();
+                wallCleared = true;
+            }
         }
     }
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        focusVideo.release();
         U.MAIN.removeCallbacks(wakePicker);
         if (screenOnReg) {
             screenOnReg = false;
@@ -650,6 +682,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         } else if (key.startsWith("svc_hide_") || key.startsWith("svc_pin_")) {
             fillServices();
             V.unclip(svcRow);
+        } else if (U.P_XPERIENCE_URL.equals(key) || U.P_XPERIENCE_REV.equals(key)) {
+            XperienceClient.clearMemCache();
+            fillXperienceCollections();
+            loadXperience();
         }
     }
 
@@ -787,6 +823,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             heroGap = space(18);
             col.addView(heroGap);
             buildContinue(col);
+            buildXperience(col);
             buildWatchlist(col);
             if (prefs.getBoolean(U.P_APPS_FIRST, true)) {
                 buildApps(col);
@@ -1675,10 +1712,28 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void buildServices(LinearLayout col) {
-        LinearLayout block = U.col(this);
-        header(block, "Streaming services").setText("on " + U.playerLabel(this, U.playerPkg(this)));
-        svcRow = row(block, SHELF_GAP, CARD_PAD);
-        col.addView(block, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+        svcBlock = U.col(this);
+        header(svcBlock, "Streaming services").setText("on " + U.playerLabel(this, U.playerPkg(this)));
+        svcRow = row(svcBlock, SHELF_GAP, CARD_PAD);
+        col.addView(svcBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+    }
+
+    private void buildXperience(LinearLayout col) {
+        xpMoodBlock = U.col(this);
+        xpMoodBlock.setClipChildren(false);
+        xpMoodBlock.setClipToPadding(false);
+        header(xpMoodBlock, "Curated for tonight").setText("Xperience");
+        xpMoodRow = row(xpMoodBlock, 8, 2);
+        xpMoodPosterRow = row(xpMoodBlock, SHELF_GAP, CARD_PAD);
+        xpMoodBlock.addView(space(6));
+        xpMoodBlock.setVisibility(View.GONE);
+        col.addView(xpMoodBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+
+        xpCollectionsBox = U.col(this);
+        xpCollectionsBox.setClipChildren(false);
+        xpCollectionsBox.setClipToPadding(false);
+        xpCollectionsBox.setVisibility(View.GONE);
+        col.addView(xpCollectionsBox, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
     }
 
     private void buildApps(LinearLayout col) {
@@ -1765,11 +1820,21 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         shelvesBox.setClipChildren(false);
         shelvesBox.setClipToPadding(false);
         buildContinue(shelvesBox);
+        buildXperience(shelvesBox);
         buildWatchlist(shelvesBox);
         buildServices(shelvesBox);
-        shelvesBox.setVisibility(View.GONE);
-        shelvesBox.setAlpha(0f);
-        area.addView(shelvesBox, U.flp(U.MATCH, U.WRAP, Gravity.BOTTOM));
+
+        shelvesScroll = new ServiceActivity.AnchoredScroll(this);
+        shelvesScroll.setVerticalScrollBarEnabled(false);
+        shelvesScroll.setVerticalFadingEdgeEnabled(true);
+        shelvesScroll.setFadingEdgeLength(V.dp(18));
+        shelvesScroll.setFocusable(false);
+        shelvesScroll.setClipChildren(false);
+        shelvesScroll.setClipToPadding(false);
+        shelvesScroll.addView(shelvesBox, new FrameLayout.LayoutParams(U.MATCH, U.WRAP));
+        shelvesScroll.setVisibility(View.GONE);
+        shelvesScroll.setAlpha(0f);
+        area.addView(shelvesScroll, U.flp(U.MATCH, V.dp(330), Gravity.BOTTOM));
 
         col.addView(area, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
     }
@@ -1782,8 +1847,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private List<LinearLayout> visibleShelves() {
         List<LinearLayout> out = new ArrayList<>();
         if (shelfShown(cwBlock, cwRow)) out.add(cwRow);
+        if (shelfShown(xpMoodBlock, xpMoodRow)) {
+            out.add(xpMoodRow);
+            if (xpMoodPosterRow != null && xpMoodPosterRow.getChildCount() > 0) out.add(xpMoodPosterRow);
+        }
+        if (xpCollectionsBox != null && xpCollectionsBox.getVisibility() == View.VISIBLE) {
+            for (LinearLayout r : xpCollectionRows) {
+                if (r != null && r.getChildCount() > 0) out.add(r);
+            }
+        }
         if (shelfShown(wlBlock, wlRow)) out.add(wlRow);
-        if (svcRow != null && svcRow.getChildCount() > 0) out.add(svcRow);
+        if (svcBlock != null && svcBlock.getVisibility() == View.VISIBLE && svcRow != null && svcRow.getChildCount() > 0) out.add(svcRow);
         return out;
     }
 
@@ -1834,40 +1908,43 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void setShelvesOpen(boolean open, boolean animate) {
-        if (!cinemaDock || shelvesBox == null || dockArea == null || shelvesOpen == open) return;
+        View shelvesContainer = shelvesScroll != null ? shelvesScroll : shelvesBox;
+        if (!cinemaDock || shelvesContainer == null || dockArea == null || shelvesOpen == open) return;
         shelvesOpen = open;
+        if (!open) focusVideo.stop();
         updateHeroCompact(open);
         if (shelvesScrim != null) {
             shelvesScrim.animate().cancel();
             shelvesScrim.animate().alpha(open ? 1f : 0f).setDuration(open ? 260 : 180).start();
         }
         if (open) {
+            if (shelvesScroll != null) shelvesScroll.scrollTo(0, 0);
             dockArea.animate().cancel();
-            shelvesBox.animate().cancel();
+            shelvesContainer.animate().cancel();
             if (animate) {
                 dockArea.animate().alpha(0f).translationY(V.dpf(22)).setDuration(180).withEndAction(() -> {
                     if (shelvesOpen) dockArea.setVisibility(View.GONE);
                 }).start();
-                shelvesBox.setVisibility(View.VISIBLE);
-                shelvesBox.setAlpha(0f);
-                shelvesBox.setTranslationY(V.dpf(24));
-                shelvesBox.animate().alpha(1f).translationY(0f).setDuration(260)
+                shelvesContainer.setVisibility(View.VISIBLE);
+                shelvesContainer.setAlpha(0f);
+                shelvesContainer.setTranslationY(V.dpf(24));
+                shelvesContainer.animate().alpha(1f).translationY(0f).setDuration(260)
                         .setInterpolator(new DecelerateInterpolator(1.5f)).start();
             } else {
                 dockArea.setAlpha(0f);
                 dockArea.setVisibility(View.GONE);
-                shelvesBox.setVisibility(View.VISIBLE);
-                shelvesBox.setAlpha(1f);
-                shelvesBox.setTranslationY(0f);
+                shelvesContainer.setVisibility(View.VISIBLE);
+                shelvesContainer.setAlpha(1f);
+                shelvesContainer.setTranslationY(0f);
             }
             final View target = firstShelfItem();
             if (target != null) target.post(target::requestFocus);
         } else {
             dockArea.animate().cancel();
-            shelvesBox.animate().cancel();
+            shelvesContainer.animate().cancel();
             if (animate) {
-                shelvesBox.animate().alpha(0f).translationY(V.dpf(22)).setDuration(180).withEndAction(() -> {
-                    if (!shelvesOpen) shelvesBox.setVisibility(View.GONE);
+                shelvesContainer.animate().alpha(0f).translationY(V.dpf(22)).setDuration(180).withEndAction(() -> {
+                    if (!shelvesOpen) shelvesContainer.setVisibility(View.GONE);
                 }).start();
                 dockArea.setVisibility(View.VISIBLE);
                 dockArea.setAlpha(0f);
@@ -1875,8 +1952,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 dockArea.animate().alpha(1f).translationY(0f).setDuration(240)
                         .setInterpolator(new DecelerateInterpolator(1.5f)).start();
             } else {
-                shelvesBox.setAlpha(0f);
-                shelvesBox.setVisibility(View.GONE);
+                shelvesContainer.setAlpha(0f);
+                shelvesContainer.setVisibility(View.GONE);
                 dockArea.setVisibility(View.VISIBLE);
                 dockArea.setAlpha(1f);
                 dockArea.setTranslationY(0f);
@@ -1931,6 +2008,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (cwRow == null) return;
         boolean hadFocus = getCurrentFocus() != null && ui.hasFocus();
         fillContinue();
+        fillXperienceCollections();
         fillWatchlist();
         fillServices();
         fillApps();
@@ -3118,6 +3196,189 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         startActivity(new Intent(this, ServiceActivity.class).putExtra("service", key));
     }
 
+    private void openXperienceFolder(String folderId) {
+        if (TextUtils.isEmpty(folderId)) return;
+        focusVideo.stop();
+        startActivity(new Intent(this, ServiceActivity.class).putExtra("xperience_folder", folderId));
+    }
+
+    // --- Xperience Mood Picker Pills & dynamic collections
+
+    private void loadXperience() {
+        final Context app = getApplicationContext();
+        if (TextUtils.isEmpty(XperienceClient.baseUrl(app))) {
+            xpMoods.clear();
+            if (xpMoodBlock != null) xpMoodBlock.setVisibility(View.GONE);
+            refreshDockCaption();
+            return;
+        }
+        U.IO.execute(() -> {
+            final List<XperienceClient.HomeRow> pills = XperienceClient.loadMoodPills(app);
+            U.MAIN.post(() -> {
+                if (isDestroyed()) return;
+                xpMoods.clear();
+                xpMoods.addAll(pills);
+                fillMoodPills();
+            });
+        });
+    }
+
+    private void fillMoodPills() {
+        if (xpMoodBlock == null || xpMoodRow == null || xpMoodPosterRow == null) return;
+        xpMoodRow.removeAllViews();
+        if (xpMoods.isEmpty()) {
+            xpMoodBlock.setVisibility(View.GONE);
+            refreshDockCaption();
+            return;
+        }
+        if (xpMoodIdx < 0 || xpMoodIdx >= xpMoods.size()) xpMoodIdx = 0;
+        xpMoodBlock.setVisibility(View.VISIBLE);
+        for (int i = 0; i < xpMoods.size(); i++) {
+            final int idx = i;
+            final XperienceClient.HomeRow hr = xpMoods.get(i);
+            final TextView pill = V.text(this, hr.name, 10.5f, 600, V.TEXT);
+            pill.setSingleLine(true);
+            pill.setFocusable(true);
+            pill.setFocusableInTouchMode(true);
+            pill.setPadding(V.dp(13), V.dp(6), V.dp(13), V.dp(6));
+            pill.setContentDescription(hr.name);
+            styleMoodPill(pill, idx == xpMoodIdx, false);
+            pill.setOnFocusChangeListener((v, has) -> {
+                styleMoodPill(pill, idx == xpMoodIdx, has);
+                pill.animate().scaleX(has ? V.FOCUS_ZOOM : 1f).scaleY(has ? V.FOCUS_ZOOM : 1f)
+                        .setDuration(V.FOCUS_MS).setInterpolator(new DecelerateInterpolator()).start();
+            });
+            pill.setOnClickListener(v -> selectMoodPill(idx));
+            addToRow(xpMoodRow, pill);
+        }
+        V.unclip(xpMoodRow);
+        selectMoodPill(xpMoodIdx);
+        refreshDockCaption();
+    }
+
+    private void styleMoodPill(TextView pill, boolean active, boolean focused) {
+        GradientDrawable bg;
+        if (focused) {
+            bg = focusGlass(V.dpf(14));
+            pill.setTextColor(V.TEXT);
+        } else if (active) {
+            bg = V.shape(U.alpha(V.cinemaAccent(), 0.24f), 14, U.alpha(V.cinemaAccent(), 0.72f));
+            pill.setTextColor(V.TEXT);
+        } else {
+            bg = V.shape(0x18FFFFFF, 14, V.LINE);
+            pill.setTextColor(U.alpha(V.TEXT, 0.80f));
+        }
+        pill.setBackground(bg);
+    }
+
+    private void selectMoodPill(final int idx) {
+        if (idx < 0 || idx >= xpMoods.size() || xpMoodPosterRow == null) return;
+        xpMoodIdx = idx;
+        for (int i = 0; i < xpMoodRow.getChildCount(); i++) {
+            View ch = xpMoodRow.getChildAt(i);
+            if (ch instanceof TextView) styleMoodPill((TextView) ch, i == xpMoodIdx, ch.hasFocus());
+        }
+        final XperienceClient.HomeRow hr = xpMoods.get(idx);
+        final int tok = ++xpMoodLoadToken;
+        final Context app = getApplicationContext();
+        U.IO.execute(() -> {
+            final List<Nuvio.Item> items = XperienceClient.fetchCatalog(app, hr.type, hr.catalogId);
+            U.MAIN.post(() -> {
+                if (isDestroyed() || tok != xpMoodLoadToken || xpMoodPosterRow == null) return;
+                xpMoodPosterRow.removeAllViews();
+                int limit = Math.min(items.size(), 18);
+                for (int k = 0; k < limit; k++) {
+                    final Nuvio.Item it = items.get(k);
+                    FrameLayout card = makeTitleCard(it, hr.name, 0f, () -> showTitleMenu(it, false, () -> Streaming.open(this, it)), null);
+                    addToRow(xpMoodPosterRow, card);
+                }
+                V.unclip(xpMoodPosterRow);
+            });
+        });
+    }
+
+    private void fillXperienceCollections() {
+        if (xpCollectionsBox == null) return;
+        focusVideo.stop();
+        xpCollectionsBox.removeAllViews();
+        xpCollectionRows.clear();
+        List<XperienceClient.Collection> cols = XperienceClient.loadBundle(this).collections;
+        if (cols.isEmpty()) {
+            xpCollectionsBox.setVisibility(View.GONE);
+            if (svcBlock != null) svcBlock.setVisibility(View.VISIBLE);
+            refreshDockCaption();
+            return;
+        }
+        xpCollectionsBox.setVisibility(View.VISIBLE);
+        if (svcBlock != null) svcBlock.setVisibility(View.GONE);
+        int tw = tileW(), th = tileH(), pad = V.dp(CARD_PAD);
+        for (final XperienceClient.Collection col : cols) {
+            LinearLayout block = U.col(this);
+            block.setClipChildren(false);
+            block.setClipToPadding(false);
+            header(block, col.title).setText(col.folders.size() + " collections");
+            LinearLayout r = row(block, SHELF_GAP, CARD_PAD);
+            for (final XperienceClient.Folder folder : col.folders) {
+                final FrameLayout wrap = new FrameLayout(this);
+                wrap.setFocusable(true);
+                wrap.setFocusableInTouchMode(true);
+                wrap.setClipChildren(false);
+                wrap.setClipToPadding(false);
+                wrap.setLayoutParams(new LinearLayout.LayoutParams(tw + pad * 2, th + pad * 2));
+
+                final FrameLayout inner = new FrameLayout(this);
+                V.round(inner, 11);
+                inner.setBackground(V.shape(0xFF151822, 11, V.HAIRLINE));
+                final ImageView iv = V.image(this, ImageView.ScaleType.CENTER_CROP);
+                inner.addView(iv, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+                if (!folder.hideTitle) {
+                    View scrim = new View(this);
+                    scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xCC06080E, 0x0006080E}));
+                    inner.addView(scrim, U.flp(U.MATCH, V.dp(28), Gravity.BOTTOM));
+                    TextView label = V.text(this, folder.title, 10f, 700, V.TEXT);
+                    label.setSingleLine(true);
+                    label.setEllipsize(TextUtils.TruncateAt.END);
+                    inner.addView(label, U.flp(U.MATCH, U.WRAP, Gravity.BOTTOM, 7, 0, 7, 5));
+                }
+                if (!TextUtils.isEmpty(folder.coverUrl)) loadArt(iv, folder.coverUrl, tw);
+                wrap.addView(inner, new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
+
+                final View ring = new View(this);
+                GradientDrawable rg = V.shape(0, 14, 0);
+                rg.setStroke(V.dp(1.5f), V.FOCUS);
+                ring.setBackground(rg);
+                ring.setAlpha(0f);
+                wrap.addView(ring, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+                wrap.setContentDescription(folder.title);
+                wrap.setOnFocusChangeListener((v, has) -> {
+                    wrap.animate().scaleX(has ? V.FOCUS_ZOOM : 1f).scaleY(has ? V.FOCUS_ZOOM : 1f)
+                            .setDuration(V.FOCUS_MS).setInterpolator(new DecelerateInterpolator()).start();
+                    ring.animate().alpha(has ? 1f : 0f).setDuration(V.FOCUS_MS).start();
+                    if (has) {
+                        setHero("xp:" + folder.id, col.title, folder.title, folder.titleLogoUrl,
+                                folder.catalogs.size() + (folder.catalogs.size() == 1 ? " curated row" : " curated rows"),
+                                0f, null, folder.heroBackdropUrl != null ? folder.heroBackdropUrl : folder.coverUrl);
+                        if (!TextUtils.isEmpty(folder.focusVideoUrl)) {
+                            focusVideo.schedule(this, inner, folder.focusVideoUrl);
+                        } else {
+                            focusVideo.stop();
+                        }
+                    } else {
+                        focusVideo.stop();
+                    }
+                });
+                wrap.setOnClickListener(v -> openXperienceFolder(folder.id));
+                addToRow(r, wrap);
+            }
+            block.addView(space(6));
+            xpCollectionsBox.addView(block, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+            xpCollectionRows.add(r);
+        }
+        V.unclip(xpCollectionsBox);
+        refreshDockCaption();
+    }
+
     // --- apps (pinned) + All apps (or Cinema Dock icons)
 
     private void fillApps() {
@@ -3333,11 +3594,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         return wrap;
     }
 
-    /** A card in one of the shelf rows (Continue watching, Watchlist / For you, services, apps). */
+    /** A card in one of the shelf rows (Continue watching, Xperience, Watchlist / For you, services, apps). */
     private boolean isShelfCard(View f) {
         if (f == null) return false;
         Object p = f.getParent();
-        return p != null && (p == cwRow || p == wlRow || p == svcRow || p == appsRow);
+        if (p == null) return false;
+        if (p == cwRow || p == wlRow || p == svcRow || p == appsRow || p == xpMoodRow || p == xpMoodPosterRow) return true;
+        return xpCollectionRows.contains(p);
     }
 
     /** The first (start=true) or last focusable card of a row. */
@@ -4149,6 +4412,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private void enterAmbient() {
         if (ambient) return;
         stopLivePreview();
+        focusVideo.stop();
         ambient = true;
         Glass.stop();
         updateAtmospherePause();
