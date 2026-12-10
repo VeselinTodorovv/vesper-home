@@ -27,6 +27,7 @@ if not exist "%B%\a11y-enabled.txt" "%ADB%" -s %IP% shell settings get secure ac
 rem -- make Vesper the home screen; a tiny helper sends the remote's Home button to it (preserves other a11y services) --
 "%ADB%" -s %IP% shell cmd package set-home-activity %P%/.HomeActivity
 "%ADB%" -s %IP% shell "S=%P%/%P%.HomeButtonService; SH=%P%/.HomeButtonService; C=$(settings get secure enabled_accessibility_services | tr -d '\r\n'); OUT=''; IFS=:; for x in $C; do case $x in ''|null|$S|$SH) continue;; esac; OUT=${OUT:+$OUT:}$x; done; settings put secure enabled_accessibility_services ${OUT:+$OUT:}$S; settings put secure accessibility_enabled 1"
+"%ADB%" -s %IP% shell cmd notification allow_listener %P%/.MediaBridgeService >nul 2>&1
 rem -- hand over your settings via the DUMP-protected ConfigReceiver (kept only on the device) --
 set "X="
 if not "%NAME%"=="" set X=%X% --es name "%NAME%"

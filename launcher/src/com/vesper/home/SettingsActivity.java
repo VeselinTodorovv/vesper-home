@@ -1192,6 +1192,14 @@ public class SettingsActivity extends Activity {
                 ? "Trakt (" + activeProf.name + ")" : "Trakt";
         action(profLabel, "Sign this profile into Trakt via QR device code (tokens are stored per profile)",
                 this::traktStatusLabel, this::onTraktRowClick);
+        section("SPOTIFY & NOW PLAYING");
+        action("Now Playing access",
+                "Uses MediaSessionManager only for Spotify (never reads notification contents). ADB: "
+                        + MediaBridgeService.ADB_GRANT_CMD,
+                this::mediaBridgeStatusLabel, this::onMediaBridgeRowClick);
+        toggle("Spotify Lyrics Ambient",
+                "Show Hi-Fi vinyl & synced lyrics after 20s idle while Spotify plays (independent of cinema ambient)",
+                U.P_LYRICS_AMBIENT, true);
         section("PLAYERS & WATCH NEXT");
         action("Player app", "Default app for opening titles (Auto, any installed Nuvio fork, or Stremio)",
                 () -> Glyphs.with(Glyphs.appIcon(this, U.playerPkg(this), U.s(15)), playerChoiceLabel()), this::pickPlayerChoice);
@@ -1411,6 +1419,10 @@ public class SettingsActivity extends Activity {
         action("4. Continue watching access", "Lets Vesper show what you're watching in Nuvio, Jellyfin apps and other TV apps that share it",
                 this::watchNextChecklistLabel, this::requestWatchNextAccess);
         section("CUSTOMIZE");
+        action("Spotify Now Playing access",
+                "Optional: shows the top-bar Now Playing pill and Hi-Fi Lyrics Ambient. ADB: "
+                        + MediaBridgeService.ADB_GRANT_CMD,
+                this::mediaBridgeStatusLabel, this::onMediaBridgeRowClick);
         action("Phone setup (QR)", "Upload custom icons for apps, Live TV, All apps & Settings or set your weather city",
                 () -> "QR \u203a", this::showPhoneSetup);
     }
@@ -2099,6 +2111,38 @@ public class SettingsActivity extends Activity {
         } else {
             phoneReturnFocus = null;
         }
+    }
+
+    private String mediaBridgeStatusLabel() {
+        return MediaBridgeService.isNotificationAccessGranted(this)
+                ? "\u2713 Connected" : "Notification access needed";
+    }
+
+    private void onMediaBridgeRowClick() {
+        if (MediaBridgeService.isNotificationAccessGranted(this)) {
+            glassMenu.show("Now Playing access",
+                    "Connected to active media sessions for allowlisted apps (Spotify TV). "
+                            + "Vesper never reads, stores, or logs notification contents.",
+                    new String[] {"Refresh active session", "Close"}, -1, which -> {
+                        if (which == 0) {
+                            MediaBridgeService.refreshNow();
+                            say("Refreshed active media session", Toast.LENGTH_SHORT);
+                        }
+                    });
+            return;
+        }
+        glassMenu.show("Notification access needed",
+                "Android TV requires Notification Listener access to read active Spotify playback sessions "
+                        + "(Vesper never reads or logs notification contents).\n\nRun via ADB:\n"
+                        + MediaBridgeService.ADB_GRANT_CMD,
+                new String[] {"Open Android settings", "Close"}, -1, which -> {
+                    if (which == 0) {
+                        Intent i = new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
+                        if (!Apps.start(this, i)) {
+                            Apps.start(this, new Intent(Settings.ACTION_SETTINGS));
+                        }
+                    }
+                });
     }
 
     // ------------------------------------------------------------------ Trakt Device Code Sign-In (per profile)
