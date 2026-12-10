@@ -2214,8 +2214,13 @@ public class SettingsActivity extends Activity {
         TextView cancelBtn = modalButton("Cancel", this::closeTraktSignIn);
         card.addView(cancelBtn, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 0));
 
-        ov.addView(card, U.flp(V.dp(370), U.WRAP, Gravity.CENTER));
+        ov.addView(card, U.flp(V.dp(390), U.WRAP, Gravity.CENTER));
+        float top = 0f;
+        for (int i = 0; i < rootView.getChildCount(); i++) top = Math.max(top, rootView.getChildAt(i).getZ());
+        ov.setOutlineProvider(null);
+        ov.setTranslationZ(top + 2f);
         rootView.addView(ov, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        ov.bringToFront();
         traktOverlay = ov;
         cancelBtn.post(cancelBtn::requestFocus);
 
