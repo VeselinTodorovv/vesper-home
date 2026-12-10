@@ -35,17 +35,48 @@ case "$VN" in
 esac
 VC="${VERSION_CODE:-$V_CORE}"
 echo "SDK: $SDK  build-tools: $BTV  platform: $JAR"
+[ -f "$JAR" ] || { echo "ERROR: Android platform jar not found: $JAR" >&2; exit 1; }
+[ -x "$BT/aapt2" ] || [ -x "$BT/aapt2.exe" ] || { echo "ERROR: aapt2 not found in $BT" >&2; exit 1; }
+[ -f "$BT/lib/d8.jar" ] || { echo "ERROR: d8.jar not found in $BT/lib" >&2; exit 1; }
+[ -x "$BT/zipalign" ] || [ -x "$BT/zipalign.exe" ] || { echo "ERROR: zipalign not found in $BT" >&2; exit 1; }
+PYTHON=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+    PYTHON="$cand"
+    break
+  fi
+done
+[ -n "$PYTHON" ] || { echo "ERROR: Python 3 (python3 or python) is required for strip_mp.py" >&2; exit 1; }
+IS_MINGW=0
+CP_SEP=":"
+case "$(uname -s)" in
+  MINGW*|MSYS*) IS_MINGW=1; CP_SEP=";" ;;
+esac
 rm -rf build && mkdir -p build/res build/classes build/dex
 "$BT/aapt2" compile --dir res -o build/res/res.zip
 "$BT/aapt2" link -I "$JAR" -A assets --manifest AndroidManifest.xml -o build/base.apk build/res/res.zip \
     --java build/gen --min-sdk-version 26 --target-sdk-version 35 --version-code "$VC" --version-name "$VN" --replace-version --auto-add-overlay
 LAMBDA="$BT/core-lambda-stubs.jar"
-javac -nowarn -Xlint:-options -source 8 -target 8 -encoding UTF-8 -bootclasspath "$JAR" -classpath "$JAR:$LAMBDA" \
+JAVAC_BOOT="$JAR"
+JAVAC_CP="$JAR:$LAMBDA"
+if [ "$IS_MINGW" -eq 1 ]; then
+  JAVAC_BOOT="$(cygpath -w "$JAR")"
+  JAVAC_CP="$(cygpath -w "$JAR");$(cygpath -w "$LAMBDA")"
+fi
+javac -nowarn -Xlint:-options -source 8 -target 8 -encoding UTF-8 -bootclasspath "$JAVAC_BOOT" -classpath "$JAVAC_CP" \
     -d build/classes $(find src build/gen -name '*.java')
-python3 strip_mp.py build/classes
+"$PYTHON" strip_mp.py build/classes
 java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 26 --lib "$JAR" --output build/dex $(find build/classes -name '*.class')
 cp build/base.apk build/unsigned.apk
-(cd build/dex && zip -q -j ../unsigned.apk classes.dex)
+if command -v zip >/dev/null 2>&1; then
+  (cd build/dex && zip -q -j ../unsigned.apk classes.dex)
+elif [ "$IS_MINGW" -eq 1 ]; then
+  (cd build/dex && "${JAVA_HOME:+$JAVA_HOME/bin/}jar" uf0 ../unsigned.apk classes.dex)
+else
+  echo "ERROR: zip is required to package classes.dex" >&2
+  exit 1
+fi
 "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
 "$(pwd)/sign.sh" build/aligned.apk build/VesperHome.apk
+"$BT/zipalign" -c -v 4 build/VesperHome.apk >/dev/null
 ls -la build/VesperHome.apk
