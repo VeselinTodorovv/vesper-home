@@ -46,7 +46,39 @@ final class TraktClient {
     private static final String API_BASE = "https://api.trakt.tv";
     private static final String USER_AGENT = "VesperHome/1.0 (Android TV)";
     static final long REFRESH_MARGIN_MS = 5 * 60_000L;
+    static final long WRITE_MIN_INTERVAL_MS = 1050L;
+    static final long LAST_ACTIVITIES_THROTTLE_MS = 60_000L;
     static final int MAX_UP_NEXT_SHOWS = 25;
+
+    interface WriteCb { void done(boolean ok, int httpCode); }
+
+    static final class Activities {
+        final String pausedAt;
+        final String episodesWatchedAt;
+        final String moviesWatchedAt;
+        final String watchlistUpdatedAt;
+
+        Activities(String pausedAt, String episodesWatchedAt, String moviesWatchedAt, String watchlistUpdatedAt) {
+            this.pausedAt = pausedAt == null ? "" : pausedAt;
+            this.episodesWatchedAt = episodesWatchedAt == null ? "" : episodesWatchedAt;
+            this.moviesWatchedAt = moviesWatchedAt == null ? "" : moviesWatchedAt;
+            this.watchlistUpdatedAt = watchlistUpdatedAt == null ? "" : watchlistUpdatedAt;
+        }
+    }
+
+    static final class ActivityDiff {
+        final boolean playbackChanged;
+        final boolean watchedChanged;
+        final boolean watchlistChanged;
+
+        ActivityDiff(boolean playbackChanged, boolean watchedChanged, boolean watchlistChanged) {
+            this.playbackChanged = playbackChanged;
+            this.watchedChanged = watchedChanged;
+            this.watchlistChanged = watchlistChanged;
+        }
+
+        boolean anyChanged() { return playbackChanged || watchedChanged || watchlistChanged; }
+    }
     private static final int PROGRESS_CONCURRENCY = 3;
     private static final int TMDB_HYDRATE_CONCURRENCY = 4;
     private static final long CALENDAR_TTL_MS = 24 * 60 * 60_000L;
@@ -243,9 +275,83 @@ final class TraktClient {
         static boolean shouldUseTraktWatchlist(boolean signedIn, boolean reconnectNeeded, boolean traktLoaded) {
             return signedIn && !reconnectNeeded && traktLoaded;
         }
+
+        /** Computes required wait ms before the next serialized Trakt write (~1 POST/sec limit). */
+        static long computeWriteDelayMs(long lastWriteMs, long nowMs, long minIntervalMs) {
+            if (lastWriteMs <= 0L || minIntervalMs <= 0L) return 0L;
+            long elapsed = nowMs - lastWriteMs;
+            return elapsed >= minIntervalMs ? 0L : (minIntervalMs - elapsed);
+        }
+
+        /** Parses HTTP Retry-After header (seconds) into clamped ms (1s..30s). */
+        static long parseRetryAfterMs(String headerVal) {
+            if (headerVal == null || headerVal.trim().isEmpty()) return 2000L;
+            try {
+                long sec = Long.parseLong(headerVal.trim());
+                return Math.max(1000L, Math.min(30_000L, sec * 1000L));
+            } catch (Throwable t) {
+                return 2000L;
+            }
+        }
+
+        /** Enforces at most one /sync/last_activities check per 60s. */
+        static boolean shouldCheckActivities(long lastCheckMs, long nowMs) {
+            return lastCheckMs <= 0L || (nowMs - lastCheckMs) >= LAST_ACTIVITIES_THROTTLE_MS;
+        }
+
+        /** Diffs two /sync/last_activities snapshots so only changed categories refetch. */
+        static ActivityDiff diffActivities(Activities prev, Activities next) {
+            if (next == null) return new ActivityDiff(false, false, false);
+            if (prev == null) return new ActivityDiff(true, true, true);
+            boolean pb = !prev.pausedAt.equals(next.pausedAt);
+            boolean wa = !prev.episodesWatchedAt.equals(next.episodesWatchedAt)
+                    || !prev.moviesWatchedAt.equals(next.moviesWatchedAt);
+            boolean wl = !prev.watchlistUpdatedAt.equals(next.watchlistUpdatedAt);
+            return new ActivityDiff(pb, wa, wl);
+        }
+
+        /** Percentage-only paused label: "S03E07 · 16%" (no synthetic remaining time or done-by). */
+        static String formatPausedSubtitle(int season, int episode, String epTitle, double pct) {
+            long p = Math.max(1L, Math.min(99L, Math.round(pct)));
+            if (season > 0 && episode > 0) {
+                String code = String.format(Locale.US, "S%02dE%02d", season, episode);
+                return (epTitle == null || epTitle.trim().isEmpty())
+                        ? code + " \u00b7 " + p + "%"
+                        : code + " \u00b7 " + epTitle.trim() + " \u00b7 " + p + "%";
+            }
+            return p + "% watched";
+        }
+
+        /** Only show "Xm left · done by HH:mm" when a real duration is known (never for percentage-only Trakt items). */
+        static boolean shouldShowRemainingTime(long durationMs, float progressPct) {
+            return durationMs > 0L;
+        }
+
+        /** Pure optimistic list mutation for Watchlist add/remove (also used to verify rollback). */
+        static List<Nuvio.Item> applyOptimisticWatchlist(List<Nuvio.Item> current, Nuvio.Item target, boolean add) {
+            List<Nuvio.Item> out = current == null ? new ArrayList<>() : new ArrayList<>(current);
+            if (target == null) return out;
+            String key = dedupKey(target);
+            for (int i = out.size() - 1; i >= 0; i--) {
+                if (key.equals(dedupKey(out.get(i)))) out.remove(i);
+            }
+            if (add) out.add(0, target);
+            return out;
+        }
     }
 
     private static final Object REFRESH_LOCK = new Object();
+    private static final ExecutorService WRITE_EXEC = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "vesper-trakt-write");
+        t.setDaemon(true);
+        return t;
+    });
+    private static volatile long lastWriteAtMs;
+    private static volatile long lastActivitiesCheckMs;
+    private static volatile boolean debugOffline;
+
+    static void setDebugOffline(boolean offline) { debugOffline = offline; }
+    static boolean isDebugOffline() { return debugOffline; }
 
     private TraktClient() {}
 
@@ -574,6 +680,7 @@ final class TraktClient {
                 if (pct <= 0.5 || pct >= 99.0) continue;
                 String kind = o.optString("type", "");
                 long pausedAt = Logic.parseIsoUtcMs(o.optString("paused_at", ""));
+                long playbackId = o.optLong("id", 0L);
                 if ("episode".equals(kind)) {
                     JSONObject show = o.optJSONObject("show");
                     JSONObject ep = o.optJSONObject("episode");
@@ -583,12 +690,13 @@ final class TraktClient {
                     int s = ep.optInt("season", 0);
                     int e = ep.optInt("number", 0);
                     String epTitle = ep.optString("title", "").trim();
-                    String code = String.format(Locale.US, "S%02dE%02d", s, e);
-                    it.episode = epTitle.isEmpty()
-                            ? code + " \u00b7 " + Math.round(pct) + "%"
-                            : code + " \u00b7 " + epTitle + " \u00b7 " + Math.round(pct) + "%";
-                    it.durationMs = 100_000L;
-                    it.positionMs = Math.round(pct * 1000.0);
+                    it.seasonNum = s;
+                    it.episodeNum = e;
+                    it.traktPlaybackId = playbackId;
+                    it.episode = Logic.formatPausedSubtitle(s, e, epTitle, pct);
+                    it.progressPct = (float) (pct / 100.0);
+                    it.durationMs = 0L;
+                    it.positionMs = 0L;
                     it.engaged = pausedAt;
                     it.watchNext = true;
                     it.watchNextType = Nuvio.Resume.CONTINUE;
@@ -598,9 +706,11 @@ final class TraktClient {
                     if (movie == null) continue;
                     Nuvio.Item it = itemFromTraktMedia(movie, "movie");
                     if (it == null) continue;
-                    it.episode = Math.round(pct) + "% watched";
-                    it.durationMs = 100_000L;
-                    it.positionMs = Math.round(pct * 1000.0);
+                    it.traktPlaybackId = playbackId;
+                    it.episode = Logic.formatPausedSubtitle(0, 0, null, pct);
+                    it.progressPct = (float) (pct / 100.0);
+                    it.durationMs = 0L;
+                    it.positionMs = 0L;
                     it.engaged = pausedAt;
                     it.watchNext = true;
                     it.watchNextType = Nuvio.Resume.CONTINUE;
@@ -774,10 +884,13 @@ final class TraktClient {
             Nuvio.Item it = new Nuvio.Item();
             it.pkg = U.nuvioPkg(app);
             it.type = "series";
+            it.traktShowId = ws.traktId;
             it.tmdbId = ws.tmdbId;
             it.imdbId = TextUtils.isEmpty(ws.imdbId) ? (ws.tmdbId > 0 ? "tmdb:" + ws.tmdbId : "") : ws.imdbId;
             it.title = ws.title;
             it.year = ws.year;
+            it.seasonNum = s;
+            it.episodeNum = e;
             String code = String.format(Locale.US, "S%02dE%02d", s, e);
             it.episode = epTitle.isEmpty() ? "Up next \u00b7 " + code : code + " \u00b7 " + epTitle;
             it.engaged = ws.lastWatchedAtMs;
@@ -799,11 +912,13 @@ final class TraktClient {
         JSONObject ids = media.optJSONObject("ids");
         long tmdb = ids == null ? 0L : ids.optLong("tmdb", 0L);
         String imdb = ids == null ? "" : ids.optString("imdb", "").trim();
+        String traktId = ids == null ? "" : ids.optString("trakt", "").trim();
         if (tmdb <= 0 && imdb.isEmpty()) return null;
         Nuvio.Item it = new Nuvio.Item();
         it.type = type;
         it.tmdbId = tmdb;
         it.imdbId = !imdb.isEmpty() ? imdb : "tmdb:" + tmdb;
+        if ("series".equals(type) && !traktId.isEmpty()) it.traktShowId = traktId;
         it.title = title;
         int yr = media.optInt("year", 0);
         if (yr > 0) it.year = String.valueOf(yr);
@@ -955,6 +1070,11 @@ final class TraktClient {
                 o.put("watchNext", it.watchNext);
                 o.put("watchNextType", it.watchNextType);
                 o.put("newEpisode", it.newEpisode);
+                o.put("progressPct", it.progressPct);
+                o.put("traktPlaybackId", it.traktPlaybackId);
+                o.put("traktShowId", it.traktShowId == null ? "" : it.traktShowId);
+                o.put("seasonNum", it.seasonNum);
+                o.put("episodeNum", it.episodeNum);
                 arr.put(o);
             }
             writeText(f, arr.toString());
@@ -990,6 +1110,11 @@ final class TraktClient {
                 it.watchNext = o.optBoolean("watchNext", false);
                 it.watchNextType = o.optInt("watchNextType", -1);
                 it.newEpisode = o.optBoolean("newEpisode", false);
+                it.progressPct = (float) o.optDouble("progressPct", 0.0);
+                it.traktPlaybackId = o.optLong("traktPlaybackId", 0L);
+                it.traktShowId = emptyToNull(o.optString("traktShowId", ""));
+                it.seasonNum = o.optInt("seasonNum", 0);
+                it.episodeNum = o.optInt("episodeNum", 0);
                 if (!TextUtils.isEmpty(it.title)) out.add(it);
             }
             return out;
@@ -1031,12 +1156,356 @@ final class TraktClient {
         if (!tmp.renameTo(f)) tmp.delete();
     }
 
+    // ------------------------------------------------------------------ Milestone 3 Writes & Freshness
+
+    static boolean isInCachedWatchlist(Context c, Nuvio.Item it) {
+        if (it == null || !isConnected(c)) return false;
+        List<Nuvio.Item> cached = loadCachedWatchlist(c);
+        if (cached == null) return false;
+        String key = Logic.dedupKey(it);
+        for (Nuvio.Item x : cached) {
+            if (key.equals(Logic.dedupKey(x))) return true;
+        }
+        return false;
+    }
+
+    static List<Nuvio.Item> updateCachedWatchlist(Context c, Nuvio.Item it, boolean add) {
+        List<Nuvio.Item> cur = loadCachedWatchlist(c);
+        List<Nuvio.Item> next = Logic.applyOptimisticWatchlist(cur, it, add);
+        writeCachedItems(cacheFile(c, "wl_" + profileKey(c) + ".json"), next);
+        return next;
+    }
+
+    static void invalidateWatchlistCache(Context c) {
+        cacheFile(c, "wl_" + profileKey(c) + ".json").delete();
+    }
+
+    static void invalidateContinueCache(Context c) {
+        cacheFile(c, "cw_" + profileKey(c) + ".json").delete();
+    }
+
+    static void invalidateHiddenCache(Context c) {
+        cacheFile(c, "hidden_" + profileKey(c) + ".json").delete();
+    }
+
+    static void invalidateShowProgress(Context c, String traktShowId) {
+        if (TextUtils.isEmpty(traktShowId)) return;
+        cacheFile(c, "prog_" + profileKey(c) + "_" + traktShowId + ".json").delete();
+    }
+
+    private static void bumpRev(Context c) {
+        SharedPreferences p = U.prefs(c);
+        p.edit().putInt(U.P_TRAKT_REV, p.getInt(U.P_TRAKT_REV, 0) + 1).apply();
+    }
+
+    private static JSONObject idsJson(Nuvio.Item it) throws Exception {
+        JSONObject ids = new JSONObject();
+        if (it.tmdbId > 0) ids.put("tmdb", it.tmdbId);
+        if (!TextUtils.isEmpty(it.imdbId) && it.imdbId.startsWith("tt")) ids.put("imdb", it.imdbId);
+        if (!TextUtils.isEmpty(it.traktShowId) && "series".equalsIgnoreCase(it.type)) {
+            try { ids.put("trakt", Long.parseLong(it.traktShowId)); } catch (Throwable ignored) {}
+        }
+        return ids;
+    }
+
+    static void addToWatchlist(Context c, final Nuvio.Item it, final WriteCb cb) {
+        watchlistWrite(c, it, true, cb);
+    }
+
+    static void removeFromWatchlist(Context c, final Nuvio.Item it, final WriteCb cb) {
+        watchlistWrite(c, it, false, cb);
+    }
+
+    private static void watchlistWrite(Context c, final Nuvio.Item it, final boolean add, final WriteCb cb) {
+        final Context app = c.getApplicationContext();
+        final String path = add ? "/sync/watchlist" : "/sync/watchlist/remove";
+        enqueueWrite(app, "POST", path, () -> {
+            JSONObject ids = idsJson(it);
+            if (ids.length() == 0) return null;
+            JSONArray arr = new JSONArray().put(new JSONObject().put("ids", ids));
+            boolean isShow = "series".equalsIgnoreCase(it.type) || "tv".equalsIgnoreCase(it.type);
+            return new JSONObject().put(isShow ? "shows" : "movies", arr).toString();
+        }, (ok, code) -> {
+            Log.i(TAG, (add ? "watchlist/add" : "watchlist/remove") + " HTTP " + code);
+            if (ok) {
+                updateCachedWatchlist(app, it, add);
+                bumpRev(app);
+            }
+            if (cb != null) U.MAIN.post(() -> cb.done(ok, code));
+        });
+    }
+
+    static void markMovieWatched(Context c, final Nuvio.Item it, final WriteCb cb) {
+        final Context app = c.getApplicationContext();
+        enqueueWrite(app, "POST", "/sync/history", () -> {
+            JSONObject ids = idsJson(it);
+            if (ids.length() == 0) return null;
+            return new JSONObject().put("movies", new JSONArray().put(new JSONObject().put("ids", ids))).toString();
+        }, (ok, code) -> {
+            Log.i(TAG, "history/add movie HTTP " + code);
+            if (ok) {
+                invalidateContinueCache(app);
+                bumpRev(app);
+            }
+            if (cb != null) U.MAIN.post(() -> cb.done(ok, code));
+        });
+    }
+
+    static void markEpisodeWatched(Context c, final Nuvio.Item it, final int season, final int episode, final WriteCb cb) {
+        episodeHistoryWrite(c, it, season, episode, true, cb);
+    }
+
+    static void removeEpisodeFromHistory(Context c, final Nuvio.Item it, final int season, final int episode, final WriteCb cb) {
+        episodeHistoryWrite(c, it, season, episode, false, cb);
+    }
+
+    private static void episodeHistoryWrite(Context c, final Nuvio.Item it, final int season, final int episode,
+                                            final boolean add, final WriteCb cb) {
+        final Context app = c.getApplicationContext();
+        final String path = add ? "/sync/history" : "/sync/history/remove";
+        enqueueWrite(app, "POST", path, () -> {
+            JSONObject ids = idsJson(it);
+            if (ids.length() == 0 || season <= 0 || episode <= 0) return null;
+            JSONObject epObj = new JSONObject().put("number", episode);
+            JSONObject sObj = new JSONObject().put("number", season).put("episodes", new JSONArray().put(epObj));
+            JSONObject showObj = new JSONObject().put("ids", ids).put("seasons", new JSONArray().put(sObj));
+            return new JSONObject().put("shows", new JSONArray().put(showObj)).toString();
+        }, (ok, code) -> {
+            Log.i(TAG, (add ? "history/add" : "history/remove") + " S" + season + "E" + episode + " HTTP " + code);
+            if (ok) {
+                invalidateShowProgress(app, it.traktShowId);
+                invalidateContinueCache(app);
+                bumpRev(app);
+            }
+            if (cb != null) U.MAIN.post(() -> cb.done(ok, code));
+        });
+    }
+
+    static void markSeasonWatched(Context c, final Nuvio.Item it, final int season, final WriteCb cb) {
+        final Context app = c.getApplicationContext();
+        enqueueWrite(app, "POST", "/sync/history", () -> {
+            JSONObject ids = idsJson(it);
+            if (ids.length() == 0 || season <= 0) return null;
+            JSONObject sObj = new JSONObject().put("number", season);
+            JSONObject showObj = new JSONObject().put("ids", ids).put("seasons", new JSONArray().put(sObj));
+            return new JSONObject().put("shows", new JSONArray().put(showObj)).toString();
+        }, (ok, code) -> {
+            Log.i(TAG, "history/add season " + season + " HTTP " + code);
+            if (ok) {
+                invalidateShowProgress(app, it.traktShowId);
+                invalidateContinueCache(app);
+                bumpRev(app);
+            }
+            if (cb != null) U.MAIN.post(() -> cb.done(ok, code));
+        });
+    }
+
+    static void removePlayback(Context c, final long playbackId, final WriteCb cb) {
+        final Context app = c.getApplicationContext();
+        enqueueWrite(app, "DELETE", "/sync/playback/" + playbackId, null, (ok, code) -> {
+            Log.i(TAG, "playback/delete HTTP " + code);
+            if (ok) {
+                invalidateContinueCache(app);
+                bumpRev(app);
+            }
+            if (cb != null) U.MAIN.post(() -> cb.done(ok, code));
+        });
+    }
+
+    static void hideShowFromProgress(Context c, final Nuvio.Item it, final WriteCb cb) {
+        final Context app = c.getApplicationContext();
+        enqueueWrite(app, "POST", "/users/hidden/progress_watched", () -> {
+            JSONObject ids = idsJson(it);
+            if (ids.length() == 0) return null;
+            return new JSONObject().put("shows", new JSONArray().put(new JSONObject().put("ids", ids))).toString();
+        }, (ok, code) -> {
+            Log.i(TAG, "hidden/progress_watched HTTP " + code);
+            if (ok) {
+                invalidateHiddenCache(app);
+                invalidateContinueCache(app);
+                bumpRev(app);
+            }
+            if (cb != null) U.MAIN.post(() -> cb.done(ok, code));
+        });
+    }
+
+    /** Returns cached or fetched number of seasons for a TMDB TV show (1..30) for "Mark season watched". */
+    static int fetchShowSeasonCount(Context c, long tmdbId) {
+        if (tmdbId <= 0) return 0;
+        File mf = cacheFile(c, "tmdb_tv_" + tmdbId + ".json");
+        String body = readFreshText(mf, TMDB_META_TTL_MS);
+        if (body == null) {
+            String key = Streaming.tmdbKey(c);
+            if (!TextUtils.isEmpty(key)) {
+                try {
+                    body = Http.get("https://api.themoviedb.org/3/tv/" + tmdbId + "?api_key=" + key, 5000, 7000);
+                    if (!TextUtils.isEmpty(body)) writeText(mf, body);
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (TextUtils.isEmpty(body)) return 0;
+        try {
+            return Math.max(0, Math.min(30, new JSONObject(body).optInt("number_of_seasons", 0)));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /**
+     * Checks GET /sync/last_activities (throttled to at most once per 60s unless force=true)
+     * and returns which categories changed since the last saved snapshot. Returns null when throttled/offline.
+     */
+    static ActivityDiff checkLastActivities(Context c, boolean force) {
+        if (!isConnected(c)) return null;
+        long now = System.currentTimeMillis();
+        if (!force && !Logic.shouldCheckActivities(lastActivitiesCheckMs, now)) return null;
+        lastActivitiesCheckMs = now;
+        String body = apiGet(c, "/sync/last_activities");
+        if (TextUtils.isEmpty(body)) return null;
+        try {
+            JSONObject root = new JSONObject(body);
+            JSONObject ep = root.optJSONObject("episodes");
+            JSONObject mv = root.optJSONObject("movies");
+            JSONObject wl = root.optJSONObject("watchlist");
+            String epPaused = ep == null ? "" : ep.optString("paused_at", "");
+            String mvPaused = mv == null ? "" : mv.optString("paused_at", "");
+            String pausedAt = epPaused + "|" + mvPaused;
+            String epWatched = ep == null ? "" : ep.optString("watched_at", "");
+            String mvWatched = mv == null ? "" : mv.optString("watched_at", "");
+            String wlUpdated = wl == null ? "" : wl.optString("updated_at", "");
+            Activities next = new Activities(pausedAt, epWatched, mvWatched, wlUpdated);
+
+            File af = cacheFile(c, "act_" + profileKey(c) + ".json");
+            Activities prev = readActivities(af);
+            ActivityDiff diff = Logic.diffActivities(prev, next);
+            writeActivities(af, next);
+            Log.i(TAG, "last_activities diff: pb=" + diff.playbackChanged
+                    + " watched=" + diff.watchedChanged + " wl=" + diff.watchlistChanged);
+            return diff;
+        } catch (Throwable t) {
+            Log.w(TAG, "last_activities parse error: " + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static Activities readActivities(File f) {
+        String raw = readText(f);
+        if (TextUtils.isEmpty(raw)) return null;
+        try {
+            JSONObject o = new JSONObject(raw);
+            return new Activities(
+                    o.optString("pausedAt", ""),
+                    o.optString("episodesWatchedAt", ""),
+                    o.optString("moviesWatchedAt", ""),
+                    o.optString("watchlistUpdatedAt", ""));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void writeActivities(File f, Activities a) {
+        try {
+            JSONObject o = new JSONObject()
+                    .put("pausedAt", a.pausedAt)
+                    .put("episodesWatchedAt", a.episodesWatchedAt)
+                    .put("moviesWatchedAt", a.moviesWatchedAt)
+                    .put("watchlistUpdatedAt", a.watchlistUpdatedAt);
+            writeText(f, o.toString());
+        } catch (Throwable ignored) {}
+    }
+
+    private interface PayloadSupplier { String build() throws Exception; }
+
+    private static void enqueueWrite(final Context app, final String method, final String path,
+                                     final PayloadSupplier bodySupplier, final WriteCb internalCb) {
+        WRITE_EXEC.execute(() -> {
+            if (debugOffline || !isConnected(app)) {
+                internalCb.done(false, 0);
+                return;
+            }
+            String cid = clientId(app);
+            String token = ensureValidToken(app);
+            if (TextUtils.isEmpty(cid) || TextUtils.isEmpty(token)) {
+                internalCb.done(false, 0);
+                return;
+            }
+            String json = null;
+            if (bodySupplier != null) {
+                try {
+                    json = bodySupplier.build();
+                } catch (Throwable t) {
+                    internalCb.done(false, 0);
+                    return;
+                }
+                if (TextUtils.isEmpty(json)) {
+                    internalCb.done(false, 0);
+                    return;
+                }
+            }
+            long delay = Logic.computeWriteDelayMs(lastWriteAtMs, System.currentTimeMillis(), WRITE_MIN_INTERVAL_MS);
+            if (delay > 0L) {
+                try { Thread.sleep(delay); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            }
+            HttpResult r = executeWrite(method, API_BASE + path, json, cid, token);
+            lastWriteAtMs = System.currentTimeMillis();
+            if (r.code == 401 && refreshNow(app)) {
+                token = U.prefs(app).getString(U.P_TRAKT_ACCESS, "").trim();
+                if (!TextUtils.isEmpty(token)) {
+                    r = executeWrite(method, API_BASE + path, json, cid, token);
+                    lastWriteAtMs = System.currentTimeMillis();
+                }
+            }
+            for (int retry = 0; retry < 2 && r.code == 429; retry++) {
+                long waitMs = Logic.parseRetryAfterMs(r.retryAfter);
+                Log.w(TAG, "write 429 rate-limited, retrying in " + waitMs + "ms");
+                try { Thread.sleep(waitMs); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                r = executeWrite(method, API_BASE + path, json, cid, token);
+                lastWriteAtMs = System.currentTimeMillis();
+            }
+            boolean ok = r.code >= 200 && r.code < 300;
+            internalCb.done(ok, r.code);
+        });
+    }
+
+    private static HttpResult executeWrite(String method, String url, String json, String cid, String token) {
+        if ("DELETE".equals(method)) return httpDelete(url, cid, token);
+        return httpPostJson(url, json == null ? "{}" : json, cid, token);
+    }
+
     // ------------------------------------------------------------------ HTTP helpers (never log tokens/headers)
 
     private static final class HttpResult {
         final int code;
         final String body;
-        HttpResult(int code, String body) { this.code = code; this.body = body; }
+        final String retryAfter;
+        HttpResult(int code, String body) { this(code, body, null); }
+        HttpResult(int code, String body, String retryAfter) {
+            this.code = code; this.body = body; this.retryAfter = retryAfter;
+        }
+    }
+
+    private static HttpResult httpDelete(String url, String clientId, String bearerToken) {
+        HttpURLConnection con = null;
+        try {
+            con = (HttpURLConnection) new URL(url).openConnection();
+            con.setRequestMethod("DELETE");
+            con.setConnectTimeout(8000);
+            con.setReadTimeout(12000);
+            con.setRequestProperty("Accept", "application/json");
+            con.setRequestProperty("User-Agent", USER_AGENT);
+            con.setRequestProperty("trakt-api-version", "2");
+            con.setRequestProperty("trakt-api-key", clientId);
+            con.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            int code = con.getResponseCode();
+            String ra = con.getHeaderField("Retry-After");
+            InputStream in = code >= 200 && code < 400 ? con.getInputStream() : con.getErrorStream();
+            return new HttpResult(code, readAll(in), ra);
+        } catch (Throwable t) {
+            Log.w(TAG, "httpDelete error: " + t.getClass().getSimpleName());
+            return new HttpResult(0, null, null);
+        } finally {
+            if (con != null) con.disconnect();
+        }
     }
 
     private static HttpResult httpPostJson(String url, String jsonBody, String clientId, String bearerToken) {
@@ -1063,8 +1532,9 @@ final class TraktClient {
                 os.write(bytes);
             }
             int code = con.getResponseCode();
+            String ra = con.getHeaderField("Retry-After");
             InputStream in = code >= 200 && code < 400 ? con.getInputStream() : con.getErrorStream();
-            return new HttpResult(code, readAll(in));
+            return new HttpResult(code, readAll(in), ra);
         } catch (Throwable t) {
             Log.w(TAG, "httpPost error: " + t.getClass().getSimpleName());
             return new HttpResult(0, null);
@@ -1087,8 +1557,9 @@ final class TraktClient {
             con.setRequestProperty("trakt-api-key", clientId);
             con.setRequestProperty("Authorization", "Bearer " + bearerToken);
             int code = con.getResponseCode();
+            String ra = con.getHeaderField("Retry-After");
             InputStream in = code >= 200 && code < 400 ? con.getInputStream() : con.getErrorStream();
-            return new HttpResult(code, readAll(in));
+            return new HttpResult(code, readAll(in), ra);
         } catch (Throwable t) {
             Log.w(TAG, "httpGet error: " + t.getClass().getSimpleName());
             return new HttpResult(0, null);

@@ -86,6 +86,11 @@ public class ConfigReceiver extends BroadcastReceiver {
         }
         boolean forceExpireTrakt = intent.getBooleanExtra("trakt_force_expire", false);
         boolean corruptRefreshTrakt = intent.getBooleanExtra("trakt_corrupt_refresh", false);
+        if (intent.hasExtra("trakt_debug_offline")) {
+            boolean off = intent.getBooleanExtra("trakt_debug_offline", false);
+            TraktClient.setDebugOffline(off);
+            Log.i(TAG, "trakt_debug_offline=" + off);
+        }
         if (corruptRefreshTrakt) {
             ed.putString(U.P_TRAKT_REFRESH, "corrupt_refresh_test");
             ed.putString(U.P_TRAKT_EXPIRES, "1");

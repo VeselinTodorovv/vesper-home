@@ -102,6 +102,7 @@ final class U {
     static final String P_TRAKT_USER = "trakt_username";
     static final String P_TRAKT_RECONNECT = "trakt_reconnect_needed";
     static final String P_TRAKT_WL_PROMPTED = "trakt_wl_prompted";
+    static final String P_TRAKT_REV = "trakt_rev";
     static final String P_SPOTIFY_CLIENT_ID = "spotify_client_id";
 
     static final String NUVIO_ARC = "com.nuvio.tv.test";

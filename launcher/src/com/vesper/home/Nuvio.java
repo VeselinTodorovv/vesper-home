@@ -35,6 +35,10 @@ final class Nuvio {
         boolean watchNext;
         int watchNextType = -1; // TvContract.WatchNextPrograms.COLUMN_WATCH_NEXT_TYPE
         boolean newEpisode;     // set by TraktClient when show has a recent/upcoming calendar episode
+        float progressPct;      // 0..1 percentage-only progress (Trakt playback, no real duration)
+        long traktPlaybackId;   // Trakt /sync/playback item id for DELETE
+        String traktShowId;     // Trakt show id for targeted progress invalidation & hide
+        int seasonNum, episodeNum;
         boolean kids;          // set by Streaming.classify
         boolean directed;      // set by Streaming.tmdbPerson for directing/creator credits
         boolean mixedIn;       // a For you pick woven into the spotlight (HomeActivity.mixForYouIntoTrend)
@@ -59,6 +63,7 @@ final class Nuvio {
         }
 
         float progress() {
+            if (progressPct > 0f) return Math.min(1f, progressPct);
             if (durationMs <= 0 || positionMs <= 0) return 0f;
             return Math.min(1f, positionMs / (float) durationMs);
         }
