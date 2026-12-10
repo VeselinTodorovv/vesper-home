@@ -626,23 +626,67 @@ final class XperienceClient {
         return items;
     }
 
+    private static final int MAX_FOLDER_ROW_ITEMS = 20;
+    private static final int FOLDER_FETCH_CONCURRENCY = 3;
+
     static List<Streaming.Row> loadFolderRows(Context c, Folder folder) {
         List<Streaming.Row> out = new ArrayList<>();
         if (folder == null || folder.catalogs.isEmpty()) return out;
         String base = baseUrl(c);
         if (TextUtils.isEmpty(base)) return out;
         // Resolve human-friendly catalog names from manifest when available.
-        Map<String, String> names = new HashMap<>();
+        final Map<String, String> names = new HashMap<>();
         for (ManifestCatalog mc : fetchManifest(c)) names.put(mc.type + ":" + mc.id, mc.name);
-        int limit = Math.min(folder.catalogs.size(), 9);
-        for (int i = 0; i < limit; i++) {
-            CatalogRef ref = folder.catalogs.get(i);
-            List<Nuvio.Item> items = fetchCatalog(c, ref.type, ref.catalogId);
-            if (!items.isEmpty()) {
-                String label = names.get(ref.type + ":" + ref.catalogId);
-                if (TextUtils.isEmpty(label)) label = ref.name;
-                out.add(new Streaming.Row(label, items));
+        final int limit = Math.min(folder.catalogs.size(), 9);
+        final Context app = c.getApplicationContext();
+        final List<Nuvio.Item>[] fetched = new List[limit];
+        final String[] labels = new String[limit];
+        final String[] types = new String[limit];
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(
+                Math.min(FOLDER_FETCH_CONCURRENCY, limit));
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(limit);
+        try {
+            for (int i = 0; i < limit; i++) {
+                final int idx = i;
+                final CatalogRef ref = folder.catalogs.get(i);
+                pool.execute(() -> {
+                    try {
+                        List<Nuvio.Item> items = fetchCatalog(app, ref.type, ref.catalogId);
+                        if (items != null && !items.isEmpty()) {
+                            fetched[idx] = items.size() > MAX_FOLDER_ROW_ITEMS
+                                    ? new ArrayList<>(items.subList(0, MAX_FOLDER_ROW_ITEMS))
+                                    : items;
+                            String label = names.get(ref.type + ":" + ref.catalogId);
+                            if (TextUtils.isEmpty(label)) label = ref.name;
+                            labels[idx] = label;
+                            types[idx] = ref.type;
+                        }
+                    } finally {
+                        latch.countDown();
+                    }
+                });
             }
+            latch.await(20, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pool.shutdownNow();
+        }
+        // Disambiguate duplicate row labels (e.g. "Netflix" Movies + "Netflix" Series).
+        Map<String, Integer> counts = new HashMap<>();
+        for (int i = 0; i < limit; i++) {
+            if (fetched[i] != null && labels[i] != null) {
+                counts.put(labels[i], counts.getOrDefault(labels[i], 0) + 1);
+            }
+        }
+        for (int i = 0; i < limit; i++) {
+            if (fetched[i] == null || fetched[i].isEmpty()) continue;
+            String label = labels[i];
+            if (counts.getOrDefault(label, 0) > 1 && types[i] != null) {
+                if ("movie".equalsIgnoreCase(types[i])) label = label + " \u2014 Movies";
+                else if ("series".equalsIgnoreCase(types[i])) label = label + " \u2014 Series";
+            }
+            out.add(new Streaming.Row(label, fetched[i]));
         }
         return out;
     }
