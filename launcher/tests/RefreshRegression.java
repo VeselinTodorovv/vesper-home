@@ -339,6 +339,87 @@ public final class RefreshRegression {
         truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_CLIENT_ID, false), "Spotify client ID excluded by default");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_REV, true), "Xperience rev is transient");
         truth(!Updater.UPSTREAM_UPDATES_ENABLED, "upstream KC900 auto-updates disabled in Vesper OS");
+
+        // Phase 2a: MediaBridgeService allowlist, playback position extrapolation & listener parsing
+        truth(MediaBridgeService.Logic.isAllowedPackage("com.spotify.tv.android"), "Spotify TV is allowlisted");
+        truth(!MediaBridgeService.Logic.isAllowedPackage("com.google.android.youtube.tv"), "non-allowlisted media app ignored");
+        truth(!MediaBridgeService.Logic.isAllowedPackage(null), "null package ignored");
+        truth(MediaBridgeService.Logic.isActiveState(android.media.session.PlaybackState.STATE_PLAYING), "PLAYING is active");
+        truth(MediaBridgeService.Logic.isActiveState(android.media.session.PlaybackState.STATE_PAUSED), "PAUSED is active");
+        truth(!MediaBridgeService.Logic.isActiveState(android.media.session.PlaybackState.STATE_NONE), "NONE is inactive");
+        truth(!MediaBridgeService.Logic.isActiveState(android.media.session.PlaybackState.STATE_STOPPED), "STOPPED is inactive");
+        truth(MediaBridgeService.Logic.isPlayingState(android.media.session.PlaybackState.STATE_PLAYING), "PLAYING is playing");
+        truth(!MediaBridgeService.Logic.isPlayingState(android.media.session.PlaybackState.STATE_PAUSED), "PAUSED is not playing");
+
+        equal(15_000L, MediaBridgeService.Logic.extrapolatePositionMs(10_000L, 100_000L, 105_000L, 1.0f, true, 180_000L),
+                "playing position extrapolates forward linearly");
+        equal(10_000L, MediaBridgeService.Logic.extrapolatePositionMs(10_000L, 100_000L, 105_000L, 1.0f, false, 180_000L),
+                "paused position stays frozen");
+        equal(180_000L, MediaBridgeService.Logic.extrapolatePositionMs(175_000L, 100_000L, 110_000L, 1.0f, true, 180_000L),
+                "extrapolated position clamps to duration");
+        equal(17_500L, MediaBridgeService.Logic.extrapolatePositionMs(10_000L, 100_000L, 105_000L, 1.5f, true, 180_000L),
+                "extrapolated position honors playback speed");
+        equal(2, MediaBridgeService.Logic.pickBestSessionIndex(
+                Arrays.asList("com.other.app", "com.spotify.tv.android", "com.spotify.tv.android"),
+                new int[] {
+                        android.media.session.PlaybackState.STATE_PLAYING,
+                        android.media.session.PlaybackState.STATE_PAUSED,
+                        android.media.session.PlaybackState.STATE_PLAYING
+                }),
+                "pickBestSessionIndex ignores non-allowlisted playing app and prefers allowlisted playing over paused");
+        equal(-1, MediaBridgeService.Logic.pickBestSessionIndex(
+                Arrays.asList("com.android.bluetooth"),
+                new int[] { android.media.session.PlaybackState.STATE_PLAYING }),
+                "pickBestSessionIndex returns -1 when no allowlisted package exists");
+        truth(MediaBridgeService.Logic.isListenerEnabled(
+                "com.google.android.apps.tv.launcherx/.Foo:com.vesper.home/com.vesper.home.MediaBridgeService",
+                "com.vesper.home", "MediaBridgeService"),
+                "isListenerEnabled matches full ComponentName form");
+        truth(MediaBridgeService.Logic.isListenerEnabled(
+                "com.vesper.home/.MediaBridgeService",
+                "com.vesper.home", "MediaBridgeService"),
+                "isListenerEnabled matches short ComponentName form");
+        truth(!MediaBridgeService.Logic.isListenerEnabled(
+                "com.google.android.apps.tv.launcherx/.TvNotificationListenerService",
+                "com.vesper.home", "MediaBridgeService"),
+                "isListenerEnabled false when only other listeners are enabled");
+        equal("3:05", MediaBridgeService.Logic.formatTimeMs(185_400L), "formatTimeMs pads seconds");
+        equal("0:00", MediaBridgeService.Logic.formatTimeMs(-500L), "formatTimeMs clamps negative to 0:00");
+
+        // Phase 2a: LyricsClient LRC parser, binary search & LRCLIB selection
+        List<LyricsClient.Line> lrc = LyricsClient.Logic.parseLrc(
+                "[ar:Test Artist]\n[ti:Test Song]\n[00:12.50]First line\n[00:25.000][01:02.10]Chorus line\n[00:18.2]Second line\n[00:30.00]   \n");
+        equal(4, lrc.size(), "parseLrc parses multi-timestamp lines, skips metadata & blanks");
+        equal(12_500L, lrc.get(0).timeMs, "parseLrc parses centiseconds");
+        equal("First line", lrc.get(0).text, "parseLrc extracts text cleanly");
+        equal(18_200L, lrc.get(1).timeMs, "parseLrc sorts out-of-order timestamps chronologically");
+        equal(25_000L, lrc.get(2).timeMs, "parseLrc parses milliseconds");
+        equal(62_100L, lrc.get(3).timeMs, "parseLrc expands second timestamp of multi-tag line");
+        equal("Chorus line", lrc.get(3).text, "parseLrc duplicates text for multi-tag line");
+        equal(-1, LyricsClient.Logic.findActiveLineIndex(lrc, 5_000L), "findActiveLineIndex returns -1 before first lyric");
+        equal(0, LyricsClient.Logic.findActiveLineIndex(lrc, 12_500L), "findActiveLineIndex matches exact timestamp");
+        equal(1, LyricsClient.Logic.findActiveLineIndex(lrc, 24_999L), "findActiveLineIndex stays on prior line until next");
+        equal(3, LyricsClient.Logic.findActiveLineIndex(lrc, 90_000L), "findActiveLineIndex holds last line after final timestamp");
+
+        LyricsClient.Result lrInst = LyricsClient.Logic.buildResult(null, null, true);
+        truth(lrInst != null && lrInst.instrumental && !lrInst.hasSynced() && !lrInst.hasPlain(), "instrumental result built");
+        LyricsClient.Result lrPlain = LyricsClient.Logic.buildResult(null, "Line A\nLine B", false);
+        truth(lrPlain != null && !lrPlain.hasSynced() && lrPlain.hasPlain(), "plain-only result built");
+        equal(null, LyricsClient.Logic.buildResult("", "   ", false), "empty non-instrumental result returns null");
+        LyricsClient.Result lrBest = LyricsClient.Logic.pickBestCandidate(Arrays.asList(
+                new LyricsClient.Candidate(LyricsClient.Logic.buildResult(null, "Plain far", false), 240),
+                new LyricsClient.Candidate(LyricsClient.Logic.buildResult("[00:05.00]Hit", "Hit", false), 201),
+                new LyricsClient.Candidate(LyricsClient.Logic.buildResult(null, "Closer plain", false), 199)),
+                200L);
+        truth(lrBest != null && lrBest.hasSynced() && "Hit".equals(lrBest.synced.get(0).text),
+                "pickBestCandidate prefers synced lyrics within duration tolerance");
+        equal(null, LyricsClient.Logic.pickBestCandidate(Arrays.asList(
+                new LyricsClient.Candidate(LyricsClient.Logic.buildResult("[00:05.00]Wrong", "Wrong", false), 300)),
+                200L),
+                "pickBestCandidate rejects candidates outside duration tolerance");
+        equal(LyricsClient.Logic.cacheKey("Avenged Sevenfold", "Nightmare", 375),
+                LyricsClient.Logic.cacheKey("  avenged   sevenfold ", "NIGHTMARE", 375),
+                "cacheKey normalizes case and whitespace");
     }
 
     /** v1.4.0: profiles model, migration, 24 avatars, and per-profile Continue watching ownership. */

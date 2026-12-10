@@ -104,6 +104,7 @@ final class U {
     static final String P_TRAKT_WL_PROMPTED = "trakt_wl_prompted";
     static final String P_TRAKT_REV = "trakt_rev";
     static final String P_SPOTIFY_CLIENT_ID = "spotify_client_id";
+    static final String P_LYRICS_AMBIENT = "lyrics_ambient_on";
 
     static final String NUVIO_ARC = "com.nuvio.tv.test";
     static final String NUVIO_STD = "com.nuvio.tv";
