@@ -107,6 +107,27 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private DetailsSheet detailsSheet;
     private SearchSheet searchSheet;
     private GlassMenu glassMenu;
+    private LyricsAmbientView lyricsAmbient;
+    private LinearLayout nowPlayingPill;
+    private ImageView npArtIv;
+    private TextView npStateTxt, npLabel;
+    private String npArtKey = "";
+    private MediaBridgeService.Snapshot mediaSnap;
+    private static final long LYRICS_IDLE_MS = 20_000L;
+    private final Runnable lyricsIdleTick = new Runnable() {
+        @Override public void run() {
+            if (!started || ambient || isLyricsAmbientOpen() || anyModalOpen()) return;
+            if (prefs == null || !prefs.getBoolean(U.P_LYRICS_AMBIENT, true)) return;
+            MediaBridgeService.Snapshot snap = MediaBridgeService.current();
+            if (snap == null || !snap.isPlaying()) return;
+            if (System.currentTimeMillis() - lastInput < LYRICS_IDLE_MS - 400L) {
+                resetLyricsIdleTimer();
+                return;
+            }
+            enterLyricsAmbient();
+        }
+    };
+    private final MediaBridgeService.Listener mediaListener = this::onMediaSnapshotChanged;
     private View searchBtn, lastDetailsFocus, heroGap;
     private final List<View> topBarBtns = new ArrayList<>();
 
@@ -345,6 +366,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         U.MAIN.postDelayed(idleTick, 10000);
         U.MAIN.removeCallbacks(traktIdleTick);
         U.MAIN.postDelayed(traktIdleTick, TRAKT_IDLE_POLL_MS);
+        MediaBridgeService.addListener(mediaListener);
+        MediaBridgeService.refreshNow();
     }
 
     @Override protected void onResume() {
@@ -352,6 +375,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         HomeButtonService.noteHomeInFront(this, true);
         lastInput = System.currentTimeMillis();
         updateAtmospherePause();
+        MediaBridgeService.refreshNow();
+        resetLyricsIdleTimer();
         if (hasStartedOnce) {
             if (TraktClient.isConnected(this)) {
                 checkTraktFreshness();
@@ -391,11 +416,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         focusVideo.release();
         stopDockMove(); // leaving Home ends moving an app
         if (searchSheet != null) searchSheet.stopVoiceListening();
+        U.MAIN.removeCallbacks(lyricsIdleTick);
     }
 
     @Override protected void onStop() {
         super.onStop();
         started = false;
+        MediaBridgeService.removeListener(mediaListener);
+        if (lyricsAmbient != null) {
+            lyricsAmbient.hide(false);
+            lyricsAmbient.releaseBitmaps();
+        }
         if (wall != null) wall.pause();
         if (atmosphere != null) atmosphere.setPaused(true, false);
         stopLivePreview();
@@ -408,6 +439,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (detailsSheet != null && !detailsSheet.isOpen()) detailsSheet.releaseBitmaps();
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.removeCallbacks(traktIdleTick);
+        U.MAIN.removeCallbacks(lyricsIdleTick);
         U.MAIN.removeCallbacks(resumeWall);
         U.MAIN.removeCallbacks(trendTick);
         U.MAIN.removeCallbacks(ambientShiftTick);
@@ -429,6 +461,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             XperienceClient.clearMemCache();
             liveWallBitmap = null;
             if (detailsSheet != null && !detailsSheet.isOpen()) detailsSheet.releaseBitmaps();
+            if (lyricsAmbient != null && !lyricsAmbient.isOpen()) lyricsAmbient.releaseBitmaps();
             if (wall != null) {
                 wall.releaseBitmaps();
                 wallCleared = true;
@@ -438,6 +471,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        MediaBridgeService.removeListener(mediaListener);
+        U.MAIN.removeCallbacks(lyricsIdleTick);
+        if (lyricsAmbient != null) {
+            lyricsAmbient.hide(false);
+            lyricsAmbient.releaseBitmaps();
+        }
         focusVideo.release();
         U.MAIN.removeCallbacks(wakePicker);
         if (screenOnReg) {
@@ -459,6 +498,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (glassMenu != null && glassMenu.isOpen()) glassMenu.dismiss(false);
         if (searchSheet != null && searchSheet.isOpen()) searchSheet.dismiss();
         if (detailsSheet != null && detailsSheet.isOpen()) detailsSheet.dismiss();
+        if (isLyricsAmbientOpen()) exitLyricsAmbient(false);
         if (ambient) exitAmbient(true);
         if (cinemaDock && shelvesOpen) setShelvesOpen(false, false);
         focusDefault();
@@ -480,6 +520,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         // Details opens on top of Search (a result, a person), so it closes first and Search stays with its results.
         if (detailsSheet != null && detailsSheet.handleBack()) return;
         if (searchSheet != null && searchSheet.handleBack()) return;
+        if (isLyricsAmbientOpen()) { exitLyricsAmbient(true); return; }
         if (ambient) { exitAmbient(true); return; }
         if (cinemaDock && shelvesOpen) { setShelvesOpen(false, true); return; }
         View f = getCurrentFocus();
@@ -489,7 +530,15 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         lastInput = System.currentTimeMillis();
-        if (e.getAction() == KeyEvent.ACTION_DOWN) { firstKeyDone = true; inputVersion++; }
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            firstKeyDone = true;
+            inputVersion++;
+            if (!isLyricsAmbientOpen()) resetLyricsIdleTimer();
+        }
+        if (isLyricsAmbientOpen()) {
+            if (lyricsAmbient.handleKeyEvent(e)) return true;
+            return super.dispatchKeyEvent(e);
+        }
         if (ambient) {
             if (e.getAction() == KeyEvent.ACTION_DOWN) {
                 int k = e.getKeyCode();
@@ -635,6 +684,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             }
         } else if (U.P_ATMOSPHERE.equals(key)) {
             updateAtmosphere();
+        } else if (U.P_LYRICS_AMBIENT.equals(key)) {
+            resetLyricsIdleTimer();
         } else if (U.P_POSTER_LABELS.equals(key)) {
             fillWatchlist();
             if (wlRow != null) V.unclip(wlRow);
@@ -848,8 +899,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         ui.addView(shelvesScrim, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
         Glass.clearHosts();
         buildTopBar();
+        if (mediaSnap != null) updateNowPlayingPill(mediaSnap);
 
         buildAmbientOverlay();
+        lyricsAmbient = new LyricsAmbientView(this, () -> {
+            lastInput = System.currentTimeMillis();
+            updateAtmospherePause();
+            if (started && wall != null) Glass.start();
+            resetLyricsIdleTimer();
+            if (getCurrentFocus() == null) focusDefault();
+        });
+        root.addView(lyricsAmbient, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -1016,7 +1076,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     private void updateAtmospherePause() {
         if (atmosphere == null) return;
-        boolean pause = !started || ambient
+        boolean pause = !started || ambient || isLyricsAmbientOpen()
                 || (profileOverlay != null && profileOverlay.isOpen())
                 || (detailsSheet != null && detailsSheet.isOpen())
                 || (searchSheet != null && searchSheet.isOpen());
@@ -1121,6 +1181,69 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         right.setClipChildren(false);
         topBarBtns.clear();
         topBarBtns.add(sleepChip);
+
+        // Now Playing Liquid Glass pill (visible while Spotify / allowlisted session is active)
+        nowPlayingPill = U.row(this);
+        nowPlayingPill.setId(View.generateViewId());
+        nowPlayingPill.setFocusable(true);
+        nowPlayingPill.setFocusableInTouchMode(true);
+        nowPlayingPill.setGravity(Gravity.CENTER_VERTICAL);
+        nowPlayingPill.setPadding(V.dp(5), 0, V.dp(11), 0);
+        nowPlayingPill.setContentDescription("Now Playing (OK Play/Pause, Left/Right Skip, Up or hold OK for Lyrics)");
+        final Glass.Panel npGlass = new Glass.Panel(nowPlayingPill, V.dp(barH / 2f) / U.k, TOP_GLASS, 14);
+        npGlass.setEdge(TOP_BAR_EDGE);
+        nowPlayingPill.setBackground(npGlass);
+        npArtIv = V.image(this, ImageView.ScaleType.CENTER_CROP);
+        FrameLayout npArtBox = new FrameLayout(this);
+        npArtBox.setBackground(V.shape(0x28FFFFFF, 9, 0));
+        V.round(npArtBox, 9);
+        npArtBox.addView(npArtIv, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        nowPlayingPill.addView(npArtBox, lp(V.dp(18), V.dp(18), 0, 0, 7, 0));
+        npStateTxt = V.text(this, "\u25B6", 9.5f, 700, V.accent());
+        npStateTxt.setSingleLine(true);
+        nowPlayingPill.addView(npStateTxt, lp(U.WRAP, U.WRAP, 0, 0, 5, 0));
+        npLabel = V.text(this, "", 11f, 600, V.TEXT);
+        npLabel.setMaxWidth(V.dp(175));
+        npLabel.setShadowLayer(V.dpf(3), 0, V.dpf(1), 0x80000000);
+        V.ellipsize(npLabel);
+        nowPlayingPill.addView(npLabel, new LinearLayout.LayoutParams(U.WRAP, U.WRAP));
+        nowPlayingPill.setOnFocusChangeListener((v, has) -> {
+            nowPlayingPill.setBackground(has ? focusGlass(V.dpf(barH / 2f)) : npGlass);
+            nowPlayingPill.animate().scaleX(has ? V.FOCUS_ZOOM : 1f).scaleY(has ? V.FOCUS_ZOOM : 1f).setDuration(V.FOCUS_MS).start();
+            V.marquee(npLabel, has);
+        });
+        nowPlayingPill.setOnClickListener(v -> {
+            MediaBridgeService.togglePlayPause();
+            nowPlayingPill.animate().scaleX(0.95f).scaleY(0.95f).setDuration(75).withEndAction(() ->
+                    nowPlayingPill.animate().scaleX(nowPlayingPill.hasFocus() ? V.FOCUS_ZOOM : 1f)
+                            .scaleY(nowPlayingPill.hasFocus() ? V.FOCUS_ZOOM : 1f).setDuration(110).start()).start();
+        });
+        nowPlayingPill.setOnLongClickListener(v -> {
+            enterLyricsAmbient();
+            return true;
+        });
+        nowPlayingPill.setOnKeyListener((v, code, ev) -> {
+            if (ev.getAction() != KeyEvent.ACTION_DOWN) return false;
+            if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                enterLyricsAmbient();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                MediaBridgeService.skipPrevious();
+                nudge(nowPlayingPill, false);
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                MediaBridgeService.skipNext();
+                nudge(nowPlayingPill, true);
+                return true;
+            }
+            return false;
+        });
+        nowPlayingPill.setVisibility(View.GONE);
+        topBarBtns.add(nowPlayingPill);
+        right.addView(nowPlayingPill, lp(U.WRAP, V.dp(barH), 0, 0, 8, 0));
+
         showHdmi = hasHdmiInput();
         profileAvatarView = new AvatarArt.AvatarView(this);
         profileBtn = glassProfileButton(profileAvatarView, barH, v -> {
@@ -1230,18 +1353,114 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             Profiles.Profile active = Profiles.active(this);
             profileAvatarView.bind(this, active);
             profileBtn.setContentDescription("Profile: " + (active == null ? "" : active.name));
-            profileBtn.setNextFocusLeftId(sleepChip != null && sleepChip.getVisibility() == View.VISIBLE ? sleepChip.getId() : profileBtn.getId());
             if (searchBtn != null) {
                 profileBtn.setNextFocusRightId(searchBtn.getId());
                 searchBtn.setNextFocusLeftId(profileBtn.getId());
             }
-            if (sleepChip != null) sleepChip.setNextFocusRightId(profileBtn.getId());
+        }
+        updateTopBarFocusLinks();
+    }
+
+    private void updateTopBarFocusLinks() {
+        boolean multi = profileBtn != null && profileBtn.getVisibility() == View.VISIBLE;
+        boolean npOn = nowPlayingPill != null && nowPlayingPill.getVisibility() == View.VISIBLE;
+        boolean sleepOn = sleepChip != null && sleepChip.getVisibility() == View.VISIBLE;
+        View firstRight = multi ? profileBtn : searchBtn;
+        if (firstRight == null) return;
+        if (npOn) {
+            firstRight.setNextFocusLeftId(nowPlayingPill.getId());
+            if (sleepOn) sleepChip.setNextFocusRightId(nowPlayingPill.getId());
         } else {
-            if (searchBtn != null) {
-                searchBtn.setNextFocusLeftId(sleepChip != null && sleepChip.getVisibility() == View.VISIBLE ? sleepChip.getId() : searchBtn.getId());
-                if (sleepChip != null) sleepChip.setNextFocusRightId(searchBtn.getId());
+            firstRight.setNextFocusLeftId(sleepOn ? sleepChip.getId() : firstRight.getId());
+            if (sleepOn) sleepChip.setNextFocusRightId(firstRight.getId());
+        }
+    }
+
+    private boolean isLyricsAmbientOpen() {
+        return lyricsAmbient != null && lyricsAmbient.isOpen();
+    }
+
+    private boolean anyModalOpen() {
+        return (profileOverlay != null && profileOverlay.isOpen())
+                || (glassMenu != null && glassMenu.isOpen())
+                || (detailsSheet != null && detailsSheet.isOpen())
+                || (searchSheet != null && searchSheet.isOpen());
+    }
+
+    private void resetLyricsIdleTimer() {
+        U.MAIN.removeCallbacks(lyricsIdleTick);
+        if (!started || ambient || isLyricsAmbientOpen() || anyModalOpen()) return;
+        if (prefs == null || !prefs.getBoolean(U.P_LYRICS_AMBIENT, true)) return;
+        if (!MediaBridgeService.isPlaying()) return;
+        U.MAIN.postDelayed(lyricsIdleTick, LYRICS_IDLE_MS);
+    }
+
+    private void onMediaSnapshotChanged(MediaBridgeService.Snapshot snap) {
+        if (isDestroyed()) return;
+        mediaSnap = snap;
+        updateNowPlayingPill(snap);
+        if (lyricsAmbient != null && lyricsAmbient.isOpen()) {
+            lyricsAmbient.updateSnapshot(snap);
+        }
+        resetLyricsIdleTimer();
+    }
+
+    private void updateNowPlayingPill(MediaBridgeService.Snapshot snap) {
+        if (nowPlayingPill == null || npLabel == null || npStateTxt == null) return;
+        boolean active = snap != null && snap.isActive();
+        if (!active) {
+            boolean wasFocused = nowPlayingPill.hasFocus();
+            nowPlayingPill.setVisibility(View.GONE);
+            npArtKey = "";
+            if (npArtIv != null) npArtIv.setImageDrawable(null);
+            updateTopBarFocusLinks();
+            if (wasFocused) {
+                if (searchBtn != null) searchBtn.requestFocus();
+                else focusDefault();
+            }
+            return;
+        }
+        boolean wasHidden = nowPlayingPill.getVisibility() != View.VISIBLE;
+        nowPlayingPill.setVisibility(View.VISIBLE);
+        npStateTxt.setText(snap.isPlaying() ? "\u25B6" : "\u275A\u275A");
+        npStateTxt.setTextColor(snap.isPlaying() ? V.cinemaAccent() : U.alpha(V.TEXT, 0.72f));
+        String txt = TextUtils.isEmpty(snap.artist) ? snap.title : (snap.title + " \u00b7 " + snap.artist);
+        npLabel.setText(txt);
+        String artKey = snap.trackKey() + "|" + snap.artUri + "|" + (snap.artBitmap != null ? snap.artBitmap.hashCode() : 0);
+        if (!artKey.equals(npArtKey)) {
+            npArtKey = artKey;
+            if (snap.artBitmap != null && !snap.artBitmap.isRecycled()) {
+                npArtIv.setImageBitmap(snap.artBitmap);
+            } else if (!TextUtils.isEmpty(snap.artUri)) {
+                final String expected = artKey;
+                Img.load(this, snap.artUri, V.dp(36), bm -> {
+                    if (bm != null && expected.equals(npArtKey) && npArtIv != null) npArtIv.setImageBitmap(bm);
+                });
+            } else {
+                npArtIv.setImageDrawable(null);
             }
         }
+        if (wasHidden) updateTopBarFocusLinks();
+    }
+
+    private void enterLyricsAmbient() {
+        MediaBridgeService.Snapshot snap = mediaSnap != null ? mediaSnap : MediaBridgeService.current();
+        if (lyricsAmbient == null || snap == null || !snap.isActive()) return;
+        U.MAIN.removeCallbacks(lyricsIdleTick);
+        stopLivePreview();
+        focusVideo.stop();
+        if (ambient) exitAmbient(false);
+        Glass.stop();
+        lyricsAmbient.show(snap);
+        updateAtmospherePause();
+    }
+
+    private void exitLyricsAmbient(boolean animate) {
+        if (lyricsAmbient != null) lyricsAmbient.hide(animate);
+        lastInput = System.currentTimeMillis();
+        updateAtmospherePause();
+        if (started && wall != null) Glass.start();
+        resetLyricsIdleTimer();
     }
 
     private void handleProfileChange(boolean toastIfSwitched) {
@@ -4763,7 +4982,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     };
 
     private void enterAmbient() {
-        if (ambient) return;
+        if (ambient || isLyricsAmbientOpen()) return;
+        U.MAIN.removeCallbacks(lyricsIdleTick);
         stopLivePreview();
         focusVideo.stop();
         ambient = true;
