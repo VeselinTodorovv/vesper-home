@@ -1189,8 +1189,20 @@ final class TraktClient {
     }
 
     static void invalidateShowProgress(Context c, String traktShowId) {
-        if (TextUtils.isEmpty(traktShowId)) return;
-        cacheFile(c, "prog_" + profileKey(c) + "_" + traktShowId + ".json").delete();
+        if (!TextUtils.isEmpty(traktShowId)) {
+            cacheFile(c, "prog_" + profileKey(c) + "_" + traktShowId + ".json").delete();
+            return;
+        }
+        // When invoked from a non-Trakt tile (e.g. Xperience/Details) without traktShowId,
+        // drop cached per-show progress files for this profile so Up Next stays accurate.
+        File dir = cacheDir(c);
+        String pfx = "prog_" + profileKey(c) + "_";
+        File[] fs = dir.listFiles();
+        if (fs != null) {
+            for (File f : fs) {
+                if (f.getName().startsWith(pfx)) f.delete();
+            }
+        }
     }
 
     private static void bumpRev(Context c) {

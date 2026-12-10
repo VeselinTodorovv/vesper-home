@@ -91,6 +91,23 @@ public class ConfigReceiver extends BroadcastReceiver {
             TraktClient.setDebugOffline(off);
             Log.i(TAG, "trakt_debug_offline=" + off);
         }
+        String undoEp = intent.getStringExtra("trakt_undo_ep");
+        if (undoEp != null && !undoEp.trim().isEmpty()) {
+            String[] parts = undoEp.trim().split(":");
+            if (parts.length == 3) {
+                try {
+                    long tid = Long.parseLong(parts[0]);
+                    int s = Integer.parseInt(parts[1]);
+                    int e = Integer.parseInt(parts[2]);
+                    Nuvio.Item it = new Nuvio.Item();
+                    it.type = "series";
+                    it.tmdbId = tid;
+                    final Context app = context.getApplicationContext();
+                    TraktClient.removeEpisodeFromHistory(app, it, s, e, (ok, code) ->
+                            Log.i(TAG, "trakt_undo_ep S" + s + "E" + e + " ok=" + ok + " HTTP " + code));
+                } catch (Throwable ignored) {}
+            }
+        }
         if (corruptRefreshTrakt) {
             ed.putString(U.P_TRAKT_REFRESH, "corrupt_refresh_test");
             ed.putString(U.P_TRAKT_EXPIRES, "1");

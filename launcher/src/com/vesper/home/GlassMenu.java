@@ -39,6 +39,7 @@ final class GlassMenu {
     private View returnFocus;
     private final List<ViewGroup> blockedSiblings = new ArrayList<>();
     private final List<Integer> savedFocusability = new ArrayList<>();
+    private final List<View> blockedSelfFocus = new ArrayList<>();
     // The text prompt's field, and the window's keyboard mode to put back when the prompt closes (-1: none).
     private EditText promptInput;
     private int savedSoftInput = -1;
@@ -126,9 +127,11 @@ final class GlassMenu {
 
         View focusBtn = null;
         int wantFocus = Math.max(0, Math.min(options.length - 1, initialFocus));
+        final List<TextView> rows = new ArrayList<>(options.length);
         for (int i = 0; i < options.length; i++) {
             final int idx = i;
             final TextView row = optionRow(options[i], i == danger);
+            row.setId(View.generateViewId());
             if (swatches != null && i < swatches.length && swatches[i] != 0) {
                 GradientDrawable dot = new GradientDrawable();
                 dot.setShape(GradientDrawable.OVAL);
@@ -158,7 +161,17 @@ final class GlassMenu {
             LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(U.MATCH, U.WRAP);
             if (i > 0) rp.topMargin = V.dp(7);
             listBox.addView(row, rp);
+            rows.add(row);
             if (i == wantFocus || focusBtn == null) focusBtn = row;
+        }
+        // Explicitly chain vertical focus and clamp edges so D-pad can never escape the menu.
+        for (int i = 0; i < rows.size(); i++) {
+            TextView r = rows.get(i);
+            int id = r.getId();
+            r.setNextFocusLeftId(id);
+            r.setNextFocusRightId(id);
+            r.setNextFocusUpId(i > 0 ? rows.get(i - 1).getId() : id);
+            r.setNextFocusDownId(i + 1 < rows.size() ? rows.get(i + 1).getId() : id);
         }
 
         if (listBox != card) {
@@ -273,9 +286,10 @@ final class GlassMenu {
     }
 
     private void blockSiblings() {
-        // Block focus on all sibling views behind the modal so D-pad cannot escape
+        // Block focus on all sibling views (including self-focusable ScrollViews) behind the modal
         blockedSiblings.clear();
         savedFocusability.clear();
+        blockedSelfFocus.clear();
         for (int i = 0; i < host.getChildCount(); i++) {
             View ch = host.getChildAt(i);
             if (ch instanceof ViewGroup) {
@@ -283,6 +297,10 @@ final class GlassMenu {
                 blockedSiblings.add(vg);
                 savedFocusability.add(vg.getDescendantFocusability());
                 vg.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            }
+            if (ch.isFocusable()) {
+                blockedSelfFocus.add(ch);
+                ch.setFocusable(false);
             }
         }
     }
@@ -292,6 +310,8 @@ final class GlassMenu {
         ov.setBackgroundColor(0xD605070C); // dark enough that video, subtitles and rows behind don't compete
         ov.setClickable(true);
         ov.setOnClickListener(v -> dismiss(true));
+        ov.setFocusable(false);
+        ov.setFocusableInTouchMode(false);
         return ov;
     }
 
@@ -410,6 +430,10 @@ final class GlassMenu {
         }
         blockedSiblings.clear();
         savedFocusability.clear();
+        for (int i = 0; i < blockedSelfFocus.size(); i++) {
+            blockedSelfFocus.get(i).setFocusable(true);
+        }
+        blockedSelfFocus.clear();
     }
 
     private void restoreFocusIfNeeded(boolean restoreFocus) {
