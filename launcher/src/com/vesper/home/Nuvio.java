@@ -34,6 +34,7 @@ final class Nuvio {
         String spot;           // spotlight label: the TMDB list this title came from
         boolean watchNext;
         int watchNextType = -1; // TvContract.WatchNextPrograms.COLUMN_WATCH_NEXT_TYPE
+        boolean newEpisode;     // set by TraktClient when show has a recent/upcoming calendar episode
         boolean kids;          // set by Streaming.classify
         boolean directed;      // set by Streaming.tmdbPerson for directing/creator credits
         boolean mixedIn;       // a For you pick woven into the spotlight (HomeActivity.mixForYouIntoTrend)

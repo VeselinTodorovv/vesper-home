@@ -2110,6 +2110,7 @@ public class SettingsActivity extends Activity {
 
     private String traktStatusLabel() {
         if (!TraktClient.hasClientId(this)) return "Client ID needed";
+        if (TraktClient.needsReconnect(this)) return "Reconnect needed";
         if (TraktClient.isSignedIn(this)) {
             String u = TraktClient.username(this);
             return TextUtils.isEmpty(u) ? "Connected" : "@" + u;
@@ -2121,6 +2122,10 @@ public class SettingsActivity extends Activity {
         if (!TraktClient.hasClientId(this)) {
             say("Add your Trakt Client ID in Phone setup (QR) first", Toast.LENGTH_LONG);
             showPhoneSetup();
+            return;
+        }
+        if (TraktClient.needsReconnect(this)) {
+            showTraktSignIn();
             return;
         }
         if (TraktClient.isSignedIn(this)) {
@@ -2261,7 +2266,10 @@ public class SettingsActivity extends Activity {
                                 refreshAll();
                                 say("Trakt " + label, Toast.LENGTH_SHORT);
                                 U.MAIN.postDelayed(() -> {
-                                    if (tok == traktPollToken) closeTraktSignIn();
+                                    if (tok == traktPollToken) {
+                                        closeTraktSignIn();
+                                        maybePromptLocalWatchlistCopy();
+                                    }
                                 }, 1400);
                             } else if ("pending".equals(pr.status)) {
                                 traktPollTick = poller[0];
@@ -2307,6 +2315,29 @@ public class SettingsActivity extends Activity {
         } else {
             traktReturnFocus = null;
         }
+    }
+
+    /** One-time prompt on first Trakt connect when local Watchlist has items. Never deletes local items. */
+    private void maybePromptLocalWatchlistCopy() {
+        if (isDestroyed() || prefs.getBoolean(U.P_TRAKT_WL_PROMPTED, false)) return;
+        final List<Nuvio.Item> local = Watchlist.load(this);
+        if (local.isEmpty()) return;
+        prefs.edit().putBoolean(U.P_TRAKT_WL_PROMPTED, true).apply();
+        String title = "Copy " + local.size() + " local watchlist "
+                + (local.size() == 1 ? "item" : "items") + " to Trakt?";
+        glassMenu.show(title, new String[] {"Copy to Trakt", "Skip"}, which -> {
+            if (which != 0) return;
+            say("Copying watchlist to Trakt\u2026", Toast.LENGTH_SHORT);
+            final android.content.Context app = getApplicationContext();
+            U.IO.execute(() -> {
+                int copied = TraktClient.pushLocalWatchlist(app, local);
+                U.MAIN.post(() -> {
+                    if (isDestroyed()) return;
+                    say(copied > 0 ? "Copied " + copied + " items to Trakt" : "Couldn't copy watchlist right now",
+                            Toast.LENGTH_SHORT);
+                });
+            });
+        });
     }
 
     private void editTmdbOnTv() {

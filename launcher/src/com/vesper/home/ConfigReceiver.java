@@ -85,7 +85,12 @@ public class ConfigReceiver extends BroadcastReceiver {
             changed = true;
         }
         boolean forceExpireTrakt = intent.getBooleanExtra("trakt_force_expire", false);
-        if (forceExpireTrakt) {
+        boolean corruptRefreshTrakt = intent.getBooleanExtra("trakt_corrupt_refresh", false);
+        if (corruptRefreshTrakt) {
+            ed.putString(U.P_TRAKT_REFRESH, "corrupt_refresh_test");
+            ed.putString(U.P_TRAKT_EXPIRES, "1");
+            changed = true;
+        } else if (forceExpireTrakt) {
             ed.putString(U.P_TRAKT_EXPIRES, "1");
             changed = true;
         }
@@ -95,11 +100,13 @@ public class ConfigReceiver extends BroadcastReceiver {
             changed = true;
         }
         if (changed) ed.apply();
-        if (forceExpireTrakt) {
+        if (corruptRefreshTrakt || forceExpireTrakt) {
             final Context app = context.getApplicationContext();
+            final String tag = corruptRefreshTrakt ? "trakt_corrupt_refresh" : "trakt_force_expire";
             U.IO.execute(() -> {
                 String tok = TraktClient.ensureValidToken(app);
-                Log.i(TAG, "trakt_force_expire refresh " + (tok != null ? "ok" : "failed"));
+                Log.i(TAG, tag + " refresh " + (tok != null ? "ok" : "failed")
+                        + " reconnectNeeded=" + TraktClient.needsReconnect(app));
             });
         }
     }

@@ -45,7 +45,9 @@ final class Profiles {
     static final String[] PERSONAL_BOOLEANS = {
             U.P_FY_ON,
             U.P_WL_FY,
-            U.P_SPOT_MIX_FY
+            U.P_SPOT_MIX_FY,
+            U.P_TRAKT_RECONNECT,
+            U.P_TRAKT_WL_PROMPTED
     };
     static final String[] PERSONAL_INTS = {
             U.P_ATMOSPHERE,

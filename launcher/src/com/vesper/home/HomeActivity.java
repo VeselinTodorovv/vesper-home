@@ -120,6 +120,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private int xpMoodLoadToken;
     private final FocusVideoPlayer focusVideo = new FocusVideoPlayer();
     private boolean wallCleared;
+    private List<Nuvio.Item> traktWatchlist;
+    private TextView cwHeading;
+    private long coldStartAt = SystemClock.elapsedRealtime();
+    private boolean loggedFirstCw;
     /** The Watchlist shelf's heading, and whether it is showing For you right now (the switch tile flips it). */
     private TextView wlTitle, wlExtra;
     private boolean wlOnFy;
@@ -692,6 +696,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             XperienceClient.clearMemCache();
             fillXperienceCollections();
             loadXperience();
+        } else if (U.P_TRAKT_ACCESS.equals(key) || U.P_TRAKT_RECONNECT.equals(key) || U.P_TRAKT_USER.equals(key)) {
+            traktWatchlist = null;
+            nuvioSig = null;
+            loadNuvio();
+            fillWatchlist();
         }
     }
 
@@ -1240,6 +1249,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         trendBatch = -1;
         trendFailAt = 0;
         nuvioSig = null;
+        traktWatchlist = null;
         build(true);
         if (started) startBackground();
         fillRows();
@@ -1692,13 +1702,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         LinearLayout h = U.row(this);
         h.setGravity(Gravity.BOTTOM);
         h.setPadding(V.dp(EDGE), 0, V.dp(EDGE), 0);
-        h.addView(V.caps(this, "Continue watching", 9.5f, U.alpha(V.TEXT, 0.85f)));
+        cwHeading = V.caps(this, "Continue watching", 9.5f, U.alpha(V.TEXT, 0.85f));
+        h.addView(cwHeading);
         cwCount = V.text(this, "", EXTRA_SP, 500, U.alpha(V.TEXT, EXTRA_ALPHA));
         h.addView(cwCount, lp(U.WRAP, U.WRAP, 9, 0, 0, 0));
         cwTonight = V.text(this, "", EXTRA_SP, 500, U.alpha(V.TEXT, EXTRA_ALPHA));
         h.addView(cwTonight, lp(U.WRAP, U.WRAP, 7, 0, 0, 0));
-        // Cinema shelves keep their label above the hero title instead of repeating a row heading.
-        if (!cinemaDock) cwBlock.addView(h);
+        cwBlock.addView(h);
         cwRow = row(cwBlock, SHELF_GAP, 0);
         cwBlock.addView(space(8));
         col.addView(cwBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
@@ -2060,8 +2070,16 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private void fillContinue() {
         cwRow.removeAllViews();
         cwItems.clear();
-        if (nuvio != null) for (Nuvio.Item it : nuvio.continueWatching) { if (cwItems.size() < 12) cwItems.add(it); }
+        if (nuvio != null) for (Nuvio.Item it : nuvio.continueWatching) { if (cwItems.size() < 20) cwItems.add(it); }
         cwBlock.setVisibility(cwItems.isEmpty() ? View.GONE : View.VISIBLE);
+        if (cwHeading != null) {
+            cwHeading.setText(TraktClient.isConnected(this) ? "CONTINUE & UP NEXT" : "CONTINUE WATCHING");
+        }
+        if (!cwItems.isEmpty() && !loggedFirstCw && TraktClient.isConnected(this)) {
+            loggedFirstCw = true;
+            android.util.Log.i("VesperTrakt", "Continue & Up Next first render: "
+                    + (SystemClock.elapsedRealtime() - coldStartAt) + "ms (" + cwItems.size() + " items)");
+        }
         int queued = 0;
         // When the row mixes grown-up and kids' titles, the kids' ones carry a KIDS badge on the thumbnail
         // (a chip between the cards used to take a slot and push the last card off screen).
@@ -2096,7 +2114,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 bar.addView(fill, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
                 thumb.addView(bar, U.flp(U.MATCH, V.dp(2.5f), Gravity.BOTTOM));
             }
-            if (it.kids && markKids) {
+            if (it.newEpisode) {
+                TextView nb = V.caps(this, "NEW EPISODE", 5.8f, 0xFF0A0C10);
+                nb.setGravity(Gravity.CENTER);
+                nb.setPadding(V.dp(4), 0, V.dp(4), 0);
+                nb.setBackground(V.shape(V.cinemaAccent(), 4f, 0));
+                thumb.addView(nb, U.flp(U.WRAP, V.dp(11), Gravity.TOP | Gravity.START, 3, 3, 0, 0));
+            } else if (it.kids && markKids) {
                 TextView kb = V.caps(this, "Kids", 6.5f, V.TEXT);
                 kb.setGravity(Gravity.CENTER);
                 kb.setPadding(V.dp(4), 0, V.dp(4), 0);
@@ -2123,7 +2147,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 V.marquee(s, has);
                 if (has) {
                     cwCount.setText(cwItems.size() > 1 ? (idx + 1) + " of " + cwItems.size() : "");
-                    showItem(it, "Continue watching");
+                    String lbl = it.newEpisode ? "New Episode"
+                            : (it.watchNextType == Nuvio.Resume.NEXT ? "Up Next" : "Continue watching");
+                    showItem(it, lbl);
                 }
             });
             p.setOnClickListener(v -> Nuvio.open(this, it));
@@ -2257,7 +2283,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         final int scrollX = scroll != null ? scroll.getScrollX() : 0;
         final boolean wasOnFy = wlOnFy;
         wlRow.removeAllViews();
-        List<Nuvio.Item> saved = Watchlist.load(this);
+        boolean useTraktWl = TraktClient.Logic.shouldUseTraktWatchlist(
+                TraktClient.isSignedIn(this), TraktClient.needsReconnect(this), traktWatchlist != null);
+        List<Nuvio.Item> saved = useTraktWl ? traktWatchlist : Watchlist.load(this);
         boolean hasFy = prefs.getBoolean(U.P_FY_ON, true) && !fyItems.isEmpty();
         if (saved.isEmpty() && !hasFy) {
             wlOnFy = false;
@@ -2275,7 +2303,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         wlBlock.setVisibility(View.VISIBLE);
         if (wlTitle != null) wlTitle.setText(wlOnFy ? "For you" : "Watchlist");
         if (wlExtra != null) {
-            wlExtra.setText(wlOnFy ? FY_EXTRA : "saved");
+            wlExtra.setText(wlOnFy ? FY_EXTRA : (useTraktWl ? "Trakt" : "saved"));
         }
         if (!saved.isEmpty() && hasFy) addToRow(wlRow, makeShelfSwitch(!wlOnFy));
         if (wlOnFy) {
@@ -3775,12 +3803,57 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         final boolean quiet = nuvioQuiet;
         nuvioQuiet = false;
         final boolean fill = prefs.getBoolean(U.P_HERO_FILL, true);
+        final Context app = getApplicationContext();
+        final boolean traktOn = TraktClient.isConnected(app);
+        // Immediate disk-cache paint for Trakt Continue & Up Next + Watchlist on cold start
+        if (traktOn && !quiet) {
+            U.IO.execute(() -> {
+                final List<Nuvio.Item> cachedCw = TraktClient.loadCachedContinue(app);
+                final List<Nuvio.Item> cachedWl = TraktClient.loadCachedWatchlist(app);
+                if ((cachedCw != null && !cachedCw.isEmpty()) || cachedWl != null) {
+                    U.MAIN.post(() -> {
+                        if (isDestroyed() || !TextUtils.equals(forProfile, shownProfileId) || forRestore != shownRestoreGen) return;
+                        if (cachedCw != null && !cachedCw.isEmpty() && (nuvio == null || nuvio.continueWatching.isEmpty())) {
+                            Nuvio.Result cr = new Nuvio.Result();
+                            cr.continueWatching.addAll(cachedCw);
+                            applyNuvioResult(cr, null, "trakt-cache:" + cachedCw.size());
+                        }
+                        if (cachedWl != null && traktWatchlist == null) {
+                            traktWatchlist = cachedWl;
+                            fillWatchlist();
+                            if (wlRow != null) V.unclip(wlRow);
+                        }
+                    });
+                }
+            });
+        }
         U.IO.execute(() -> {
-            final Nuvio.Result r = Nuvio.load(getApplicationContext(), fill);
-            Streaming.classify(getApplicationContext(), r.continueWatching);
+            final Nuvio.Result r = Nuvio.load(app, fill);
+            Streaming.classify(app, r.continueWatching);
             tidyContinue(r.continueWatching);
             filterHiddenCw(r.continueWatching, parseHiddenCw(prefs.getString(U.P_CW_HIDDEN, "")));
-            Profiles.filterCwForActive(getApplicationContext(), r.continueWatching);
+            Profiles.filterCwForActive(app, r.continueWatching);
+            if (traktOn) {
+                List<Nuvio.Item> traktMerged = TraktClient.refreshContinueAndUpNext(app, r.continueWatching);
+                if (traktMerged != null) {
+                    r.continueWatching.clear();
+                    r.continueWatching.addAll(traktMerged);
+                } else {
+                    List<Nuvio.Item> fallbackCache = TraktClient.loadCachedContinue(app);
+                    if (fallbackCache != null && !fallbackCache.isEmpty() && r.continueWatching.isEmpty()) {
+                        r.continueWatching.addAll(fallbackCache);
+                    }
+                }
+                final List<Nuvio.Item> wlFresh = TraktClient.refreshWatchlist(app);
+                if (wlFresh != null) {
+                    U.MAIN.post(() -> {
+                        if (isDestroyed() || !TextUtils.equals(forProfile, shownProfileId) || forRestore != shownRestoreGen) return;
+                        traktWatchlist = wlFresh;
+                        fillWatchlist();
+                        if (wlRow != null) V.unclip(wlRow);
+                    });
+                }
+            }
             final StringBuilder sb = new StringBuilder();
             for (Nuvio.Item it : r.continueWatching) sb.append(it.key()).append('@').append(it.positionMs).append(';');
             final String sig = sb.append(r.picks.size()).toString();
@@ -3788,7 +3861,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             final boolean same = sig.equals(nuvioSig);
             if (quiet) android.util.Log.i("VesperNuvio", "TV rows changed while Home is showing: " + (same ? "same list, nothing to redraw" : "new list, redrawing"));
             if (quiet && same) return;
-            final Nuvio.Item pick = Streaming.becauseYouWatched(getApplicationContext(), r.continueWatching);
+            final Nuvio.Item pick = Streaming.becauseYouWatched(app, r.continueWatching);
             U.MAIN.post(() -> {
                 if (isDestroyed() || !TextUtils.equals(forProfile, shownProfileId) || forRestore != shownRestoreGen) return;
                 applyNuvioResult(r, pick, sig);

@@ -261,6 +261,36 @@ public final class RefreshRegression {
         equal("expired", TraktClient.Logic.mapPollStatus(410), "410 maps to expired");
         equal("denied", TraktClient.Logic.mapPollStatus(418), "418 maps to denied");
         equal("used", TraktClient.Logic.mapPollStatus(409), "409 maps to used");
+
+        // Phase 1b Milestone 2: dedup/merge ordering, Up Next 25-show capping, watchlist replacement
+        List<TraktClient.WatchedShow> shows = new ArrayList<>();
+        for (int i = 1; i <= 30; i++) {
+            shows.add(new TraktClient.WatchedShow("t" + i, 1000L + i, "tt" + i, "Show " + i, "2024", "", i * 1000L));
+        }
+        List<TraktClient.WatchedShow> capped = TraktClient.Logic.capRecentShows(shows, TraktClient.MAX_UP_NEXT_SHOWS);
+        equal(25, capped.size(), "Up Next caps watched shows to 25 most recent");
+        equal("Show 30", capped.get(0).title, "Up Next keeps most recently watched show first");
+        equal("Show 6", capped.get(24).title, "Up Next drops oldest shows past 25");
+
+        Nuvio.Item p1 = new Nuvio.Item(); p1.type = "movie"; p1.tmdbId = 101; p1.title = "Movie Old"; p1.engaged = 100L;
+        Nuvio.Item p2 = new Nuvio.Item(); p2.type = "series"; p2.tmdbId = 202; p2.title = "Show Paused"; p2.engaged = 500L;
+        Nuvio.Item u1 = new Nuvio.Item(); u1.type = "series"; u1.tmdbId = 202; u1.title = "Show Paused Dup"; u1.engaged = 900L;
+        Nuvio.Item u2 = new Nuvio.Item(); u2.type = "series"; u2.tmdbId = 303; u2.title = "Show UpNext"; u2.engaged = 300L;
+        Nuvio.Item l1 = new Nuvio.Item(); l1.type = "movie"; l1.tmdbId = 101; l1.title = "Local Dup"; l1.engaged = 999L;
+        Nuvio.Item l2 = new Nuvio.Item(); l2.type = "movie"; l2.tmdbId = 404; l2.title = "Local Unique"; l2.engaged = 50L;
+        List<Nuvio.Item> merged = TraktClient.Logic.mergeContinueAndUpNext(
+                Arrays.asList(p1, p2), Arrays.asList(u1, u2), Arrays.asList(l1, l2));
+        equal(4, merged.size(), "mergeContinueAndUpNext deduplicates by TMDB ID");
+        equal("Show Paused", merged.get(0).title, "most recent paused item comes first");
+        equal("Movie Old", merged.get(1).title, "older paused item comes second");
+        equal("Show UpNext", merged.get(2).title, "non-duplicate Up Next comes after paused");
+        equal("Local Unique", merged.get(3).title, "non-duplicate local WatchNext appended last");
+
+        truth(TraktClient.Logic.shouldUseTraktWatchlist(true, false, true), "signed-in healthy profile uses Trakt watchlist");
+        truth(!TraktClient.Logic.shouldUseTraktWatchlist(false, false, true), "signed-out profile keeps local watchlist");
+        truth(!TraktClient.Logic.shouldUseTraktWatchlist(true, true, true), "reconnect-needed profile falls back to local watchlist");
+        truth(!TraktClient.Logic.shouldUseTraktWatchlist(true, false, false), "unloaded Trakt watchlist falls back to local");
+        truth(TraktClient.Logic.parseIsoUtcMs("2026-12-10T20:15:00.000Z") > 0L, "ISO UTC timestamp parsed");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_CLIENT_ID, false), "Spotify client ID excluded by default");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_REV, true), "Xperience rev is transient");
         truth(!Updater.UPSTREAM_UPDATES_ENABLED, "upstream KC900 auto-updates disabled in Vesper OS");
