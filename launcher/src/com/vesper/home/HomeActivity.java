@@ -2099,6 +2099,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     // --- continue watching (from Nuvio's own Continue Watching list)
 
     private void fillContinue() {
+        View cur = getCurrentFocus();
+        final boolean hadFocus = cur != null && cur.getParent() == cwRow;
+        final Object focusTag = hadFocus ? cur.getTag() : null;
+        final int focusIdx = hadFocus ? cwRow.indexOfChild(cur) : -1;
         cwRow.removeAllViews();
         cwItems.clear();
         if (nuvio != null) for (Nuvio.Item it : nuvio.continueWatching) { if (cwItems.size() < 20) cwItems.add(it); }
@@ -2193,6 +2197,36 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         cwTonight.setText((hour >= 17 || hour < 3) && queued >= 10 ? "·  Tonight · about " + Nuvio.duration(queued * 60000L) + " to catch up" : "");
         refreshDockCaption();
+        if (hadFocus) {
+            if (cwRow.getChildCount() > 0) {
+                int targetIdx = -1;
+                if (focusTag != null) {
+                    for (int i = 0; i < cwRow.getChildCount(); i++) {
+                        if (focusTag.equals(cwRow.getChildAt(i).getTag())) {
+                            targetIdx = i;
+                            break;
+                        }
+                    }
+                }
+                if (targetIdx < 0) {
+                    targetIdx = Math.max(0, Math.min(focusIdx, cwRow.getChildCount() - 1));
+                }
+                final int fi = targetIdx;
+                final View target = cwRow.getChildAt(fi);
+                if (fi < cwItems.size()) {
+                    Nuvio.Item rep = cwItems.get(fi);
+                    cwCount.setText(cwItems.size() > 1 ? (fi + 1) + " of " + cwItems.size() : "");
+                    String lbl = rep.newEpisode ? "New Episode"
+                            : (rep.watchNextType == Nuvio.Resume.NEXT ? "Up Next" : "Continue watching");
+                    showItem(rep, lbl);
+                }
+                if (target != null) target.post(target::requestFocus);
+            } else {
+                cwCount.setText("");
+                View next = firstShelfItem();
+                if (next != null) next.post(next::requestFocus);
+            }
+        }
     }
 
     /** Dark grey-blue glass behind Continue watching cards: keeps the text readable over bright artwork. */
