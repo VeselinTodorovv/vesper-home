@@ -124,6 +124,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private TextView cwHeading;
     private long coldStartAt = SystemClock.elapsedRealtime();
     private boolean loggedFirstCw;
+    private static final long TRAKT_IDLE_POLL_MS = 15 * 60_000L;
+    private final Runnable traktIdleTick = new Runnable() {
+        @Override public void run() {
+            if (!started) return;
+            checkTraktFreshness();
+            U.MAIN.postDelayed(this, TRAKT_IDLE_POLL_MS);
+        }
+    };
     /** The Watchlist shelf's heading, and whether it is showing For you right now (the switch tile flips it). */
     private TextView wlTitle, wlExtra;
     private boolean wlOnFy;
@@ -328,13 +336,15 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             loadXperience();
         } else {
             // Returning from a film or app: let the cached Home frame paint immediately, then stagger refreshes.
-            U.MAIN.postDelayed(staggerNuvio, 240);
+            if (!TraktClient.isConnected(this)) U.MAIN.postDelayed(staggerNuvio, 240);
             U.MAIN.postDelayed(staggerTrend, 560);
             U.MAIN.postDelayed(staggerLiveWeather, 880);
         }
         if (spotBtn != null && spotBtn.hasFocus()) { U.MAIN.removeCallbacks(trendTick); U.MAIN.postDelayed(trendTick, trendMs()); }
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.postDelayed(idleTick, 10000);
+        U.MAIN.removeCallbacks(traktIdleTick);
+        U.MAIN.postDelayed(traktIdleTick, TRAKT_IDLE_POLL_MS);
     }
 
     @Override protected void onResume() {
@@ -342,9 +352,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         HomeButtonService.noteHomeInFront(this, true);
         lastInput = System.currentTimeMillis();
         updateAtmospherePause();
-        if (hasStartedOnce && nuvioAt > 0 && System.currentTimeMillis() - nuvioAt > 45000) {
-            U.MAIN.removeCallbacks(staggerNuvio);
-            U.MAIN.postDelayed(staggerNuvio, 240);
+        if (hasStartedOnce) {
+            if (TraktClient.isConnected(this)) {
+                checkTraktFreshness();
+            } else if (nuvioAt > 0 && System.currentTimeMillis() - nuvioAt > 45000) {
+                U.MAIN.removeCallbacks(staggerNuvio);
+                U.MAIN.postDelayed(staggerNuvio, 240);
+            }
         }
         if (liveNowGone()) {
             // the playlist it came from was removed or replaced (Settings): don't show or play that channel
@@ -392,6 +406,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         XperienceClient.clearMemCache();
         liveWallBitmap = null;
         U.MAIN.removeCallbacks(idleTick);
+        U.MAIN.removeCallbacks(traktIdleTick);
         U.MAIN.removeCallbacks(resumeWall);
         U.MAIN.removeCallbacks(trendTick);
         U.MAIN.removeCallbacks(ambientShiftTick);
@@ -704,6 +719,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             nuvioSig = null;
             loadNuvio();
             fillWatchlist();
+        } else if (U.P_TRAKT_REV.equals(key)) {
+            if (TraktClient.isConnected(this)) {
+                List<Nuvio.Item> cachedWl = TraktClient.loadCachedWatchlist(this);
+                if (cachedWl != null) {
+                    traktWatchlist = cachedWl;
+                    fillWatchlist();
+                    if (wlRow != null) V.unclip(wlRow);
+                }
+                nuvioSig = null;
+                loadNuvio();
+            }
         }
     }
 
@@ -2423,21 +2449,27 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         final String openLbl = cwMatch != null
                 ? Nuvio.Resume.label(cwMatch.watchNextType, cwMatch.positionMs, U.nuvioLabel(this, cwMatch.pkg))
                 : "Open in " + U.playerLabel(this, U.playerPkg(this));
-        String[] opts = multi
-                ? new String[] {"Details", openLbl, "Open with\u2026", "Remove from Watchlist"}
-                : new String[] {"Details", openLbl, "Remove from Watchlist"};
-        glassMenu.show(it.title, opts, which -> {
-            if (which == 0) {
-                openDetails(cwMatch != null ? cwMatch : it);
-            } else if (which == 1) {
-                if (cwMatch != null) Nuvio.open(this, cwMatch);
-                else Streaming.open(this, it);
-            } else if (multi && which == 2) {
-                showOpenWithMenu(cwMatch != null ? cwMatch : it, players);
-            } else {
-                Watchlist.remove(this, it);
-            }
+        final boolean traktOn = TraktClient.isConnected(this);
+        final List<String> opts = new ArrayList<>();
+        final List<Runnable> acts = new ArrayList<>();
+        opts.add("Details");
+        acts.add(() -> openDetails(cwMatch != null ? cwMatch : it));
+        opts.add(openLbl);
+        acts.add(() -> {
+            if (cwMatch != null) Nuvio.open(this, cwMatch);
+            else Streaming.open(this, it);
         });
+        if (multi) {
+            opts.add("Open with\u2026");
+            acts.add(() -> showOpenWithMenu(cwMatch != null ? cwMatch : it, players));
+        }
+        opts.add("Remove from Watchlist");
+        acts.add(() -> toggleTraktOrLocalWatchlist(it, false));
+        if (traktOn && !"series".equalsIgnoreCase(it.type) && !"tv".equalsIgnoreCase(it.type)) {
+            opts.add("Mark watched");
+            acts.add(() -> markSingleWatchedOptimistic(it));
+        }
+        glassMenu.show(it.title, opts.toArray(new String[0]), which -> acts.get(which).run());
     }
 
     /** New For you picks wait while the viewer is in the shelf, then land once focus leaves it. */
@@ -2472,7 +2504,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         final List<String> players = U.installedPlayerPkgs(this);
         final boolean multi = players.size() > 1;
         final String openLbl = "Open in " + U.playerLabel(this, U.playerPkg(this));
-        final boolean saved = Watchlist.contains(this, it);
+        final boolean traktOn = TraktClient.isConnected(this);
+        final boolean saved = traktOn ? TraktClient.isInCachedWatchlist(this, it) : Watchlist.contains(this, it);
         final String wlLbl = saved ? "Remove from Watchlist" : "+ Add to Watchlist";
         String[] opts = multi
                 ? new String[] {"Details", openLbl, "Open with\u2026", wlLbl, "Not interested"}
@@ -2485,7 +2518,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             } else if (multi && which == 2) {
                 showOpenWithMenu(it, players);
             } else if ((!multi && which == 2) || (multi && which == 3)) {
-                Watchlist.toggle(this, it);
+                toggleTraktOrLocalWatchlist(it, !saved);
             } else {
                 ForYou.hide(this, it);
                 String rk = ForYou.itemKey(it);
@@ -2609,9 +2642,187 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 Toast.makeText(this, "Shown for all profiles", Toast.LENGTH_SHORT).show();
             });
         }
-        opts.add("Hide from Continue watching");
-        acts.add(() -> hideContinueItem(it));
+        if (TraktClient.isConnected(this)) {
+            boolean isShow = "series".equalsIgnoreCase(it.type) || "tv".equalsIgnoreCase(it.type);
+            if (isShow && it.seasonNum > 0 && it.episodeNum > 0) {
+                opts.add(String.format(java.util.Locale.US, "Mark S%02dE%02d watched", it.seasonNum, it.episodeNum));
+                acts.add(() -> markSingleWatchedOptimistic(it));
+            } else if (!isShow) {
+                opts.add("Mark movie watched");
+                acts.add(() -> markSingleWatchedOptimistic(it));
+            }
+            final boolean inWl = TraktClient.isInCachedWatchlist(this, it);
+            opts.add(inWl ? "Remove from Watchlist" : "+ Add to Watchlist");
+            acts.add(() -> toggleTraktOrLocalWatchlist(it, !inWl));
+            if (it.traktPlaybackId > 0) {
+                opts.add("Remove from Continue Watching");
+                acts.add(() -> confirmRemovePlayback(it));
+            }
+            if (isShow) {
+                opts.add("Hide show from Up Next");
+                acts.add(() -> confirmHideShowUpNext(it));
+            }
+        } else {
+            opts.add("Hide from Continue watching");
+            acts.add(() -> hideContinueItem(it));
+        }
         glassMenu.show(it.title, opts.toArray(new String[0]), which -> acts.get(which).run());
+    }
+
+    /** Optimistic Watchlist add/remove (no confirm); rolls back with a short toast on API failure. */
+    private void toggleTraktOrLocalWatchlist(final Nuvio.Item it, final boolean add) {
+        if (it == null) return;
+        if (!TraktClient.isConnected(this)) {
+            if (add) { if (!Watchlist.contains(this, it)) Watchlist.toggle(this, it); }
+            else Watchlist.remove(this, it);
+            return;
+        }
+        final List<Nuvio.Item> prev = traktWatchlist == null ? TraktClient.loadCachedWatchlist(this) : new ArrayList<>(traktWatchlist);
+        traktWatchlist = TraktClient.updateCachedWatchlist(this, it, add);
+        fillWatchlist();
+        if (wlRow != null) V.unclip(wlRow);
+        TraktClient.WriteCb cb = (ok, code) -> {
+            if (!ok) {
+                traktWatchlist = prev;
+                TraktClient.updateCachedWatchlist(this, it, !add);
+                fillWatchlist();
+                if (wlRow != null) V.unclip(wlRow);
+                Toast.makeText(this, "Trakt watchlist update failed", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, add ? "Added to Trakt Watchlist" : "Removed from Trakt Watchlist", Toast.LENGTH_SHORT).show();
+            }
+        };
+        if (add) TraktClient.addToWatchlist(this, it, cb);
+        else TraktClient.removeFromWatchlist(this, it, cb);
+    }
+
+    /** Single movie or episode mark-watched (no confirm); optimistically updates Continue & Up Next and rolls back on error. */
+    private void markSingleWatchedOptimistic(final Nuvio.Item it) {
+        if (it == null || !TraktClient.isConnected(this)) return;
+        final List<Nuvio.Item> snapshot = nuvio != null ? new ArrayList<>(nuvio.continueWatching) : null;
+        final String key = TraktClient.Logic.dedupKey(it);
+        if (nuvio != null) {
+            for (int i = nuvio.continueWatching.size() - 1; i >= 0; i--) {
+                if (key.equals(TraktClient.Logic.dedupKey(nuvio.continueWatching.get(i)))) {
+                    nuvio.continueWatching.remove(i);
+                }
+            }
+            fillContinue();
+        }
+        boolean isShow = "series".equalsIgnoreCase(it.type) || "tv".equalsIgnoreCase(it.type);
+        TraktClient.WriteCb cb = (ok, code) -> {
+            if (!ok) {
+                if (nuvio != null && snapshot != null) {
+                    nuvio.continueWatching.clear();
+                    nuvio.continueWatching.addAll(snapshot);
+                    fillContinue();
+                }
+                Toast.makeText(this, "Couldn't mark watched on Trakt", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Marked watched on Trakt", Toast.LENGTH_SHORT).show();
+            }
+        };
+        if (isShow && it.seasonNum > 0 && it.episodeNum > 0) {
+            TraktClient.markEpisodeWatched(this, it, it.seasonNum, it.episodeNum, cb);
+        } else if (!isShow) {
+            TraktClient.markMovieWatched(this, it, cb);
+        }
+    }
+
+    private void confirmRemovePlayback(final Nuvio.Item it) {
+        if (it == null || it.traktPlaybackId <= 0 || glassMenu == null) return;
+        glassMenu.show("Remove " + it.title + " from Continue Watching?",
+                new String[] {"Remove", "Cancel"}, which -> {
+                    if (which != 0) return;
+                    final List<Nuvio.Item> snapshot = nuvio != null ? new ArrayList<>(nuvio.continueWatching) : null;
+                    if (nuvio != null) {
+                        for (int i = nuvio.continueWatching.size() - 1; i >= 0; i--) {
+                            if (nuvio.continueWatching.get(i).traktPlaybackId == it.traktPlaybackId) {
+                                nuvio.continueWatching.remove(i);
+                            }
+                        }
+                        fillContinue();
+                    }
+                    TraktClient.removePlayback(this, it.traktPlaybackId, (ok, code) -> {
+                        if (!ok) {
+                            if (nuvio != null && snapshot != null) {
+                                nuvio.continueWatching.clear();
+                                nuvio.continueWatching.addAll(snapshot);
+                                fillContinue();
+                            }
+                            Toast.makeText(this, "Couldn't remove from Continue Watching", Toast.LENGTH_SHORT).show();
+                        } else {
+                            Toast.makeText(this, "Removed from Continue Watching", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                });
+    }
+
+    private void confirmHideShowUpNext(final Nuvio.Item it) {
+        if (it == null || glassMenu == null) return;
+        glassMenu.show("Hide " + it.title + " from Up Next on Trakt?",
+                new String[] {"Hide show", "Cancel"}, which -> {
+                    if (which != 0) return;
+                    final List<Nuvio.Item> snapshot = nuvio != null ? new ArrayList<>(nuvio.continueWatching) : null;
+                    final String key = TraktClient.Logic.dedupKey(it);
+                    if (nuvio != null) {
+                        for (int i = nuvio.continueWatching.size() - 1; i >= 0; i--) {
+                            if (key.equals(TraktClient.Logic.dedupKey(nuvio.continueWatching.get(i)))) {
+                                nuvio.continueWatching.remove(i);
+                            }
+                        }
+                        fillContinue();
+                    }
+                    TraktClient.hideShowFromProgress(this, it, (ok, code) -> {
+                        if (!ok) {
+                            if (nuvio != null && snapshot != null) {
+                                nuvio.continueWatching.clear();
+                                nuvio.continueWatching.addAll(snapshot);
+                                fillContinue();
+                            }
+                            Toast.makeText(this, "Couldn't hide show on Trakt", Toast.LENGTH_SHORT).show();
+                        } else {
+                            Toast.makeText(this, "Hidden from Up Next on Trakt", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                });
+    }
+
+    /** Polls GET /sync/last_activities (throttled 60s) and selectively refetches only changed Trakt categories. */
+    private void checkTraktFreshness() {
+        if (!TraktClient.isConnected(this)) return;
+        final String forProfile = shownProfileId;
+        final int forRestore = shownRestoreGen;
+        final Context app = getApplicationContext();
+        U.IO.execute(() -> {
+            TraktClient.ActivityDiff diff = TraktClient.checkLastActivities(app, false);
+            if (diff == null || !diff.anyChanged()) return;
+            if (diff.playbackChanged || diff.watchedChanged) {
+                final Nuvio.Result local = Nuvio.load(app, prefs.getBoolean(U.P_HERO_FILL, true));
+                final List<Nuvio.Item> merged = TraktClient.refreshContinueAndUpNext(app, local.continueWatching);
+                if (merged != null) {
+                    local.continueWatching.clear();
+                    local.continueWatching.addAll(merged);
+                    final Nuvio.Item pick = Streaming.becauseYouWatched(app, local.continueWatching);
+                    final String sig = "trakt-fresh:" + System.currentTimeMillis();
+                    U.MAIN.post(() -> {
+                        if (isDestroyed() || !TextUtils.equals(forProfile, shownProfileId) || forRestore != shownRestoreGen) return;
+                        applyNuvioResult(local, pick, sig);
+                    });
+                }
+            }
+            if (diff.watchlistChanged) {
+                final List<Nuvio.Item> wl = TraktClient.refreshWatchlist(app);
+                if (wl != null) {
+                    U.MAIN.post(() -> {
+                        if (isDestroyed() || !TextUtils.equals(forProfile, shownProfileId) || forRestore != shownRestoreGen) return;
+                        traktWatchlist = wl;
+                        fillWatchlist();
+                        if (wlRow != null) V.unclip(wlRow);
+                    });
+                }
+            }
+        });
     }
 
     private void hideContinueItem(final Nuvio.Item it) {
@@ -2631,14 +2842,25 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         final List<String> players = U.installedPlayerPkgs(this);
         final boolean multi = players.size() > 1;
         final String openLbl = isWatching ? "Continue watching" : "Open in " + U.playerLabel(this, U.playerPkg(this));
-        String[] opts = multi
-                ? new String[] {"Details", openLbl, "Open with\u2026"}
-                : new String[] {"Details", openLbl};
-        glassMenu.show(it.title, opts, which -> {
-            if (which == 0) openDetails(it);
-            else if (which == 1) onLaunch.run();
-            else if (multi && which == 2) showOpenWithMenu(it, players);
-        });
+        final boolean traktOn = TraktClient.isConnected(this);
+        final boolean inWl = traktOn ? TraktClient.isInCachedWatchlist(this, it) : Watchlist.contains(this, it);
+        final List<String> opts = new ArrayList<>();
+        final List<Runnable> acts = new ArrayList<>();
+        opts.add("Details");
+        acts.add(() -> openDetails(it));
+        opts.add(openLbl);
+        acts.add(onLaunch);
+        if (multi) {
+            opts.add("Open with\u2026");
+            acts.add(() -> showOpenWithMenu(it, players));
+        }
+        opts.add(inWl ? "Remove from Watchlist" : "+ Add to Watchlist");
+        acts.add(() -> toggleTraktOrLocalWatchlist(it, !inWl));
+        if (traktOn && !"series".equalsIgnoreCase(it.type) && !"tv".equalsIgnoreCase(it.type)) {
+            opts.add("Mark watched");
+            acts.add(() -> markSingleWatchedOptimistic(it));
+        }
+        glassMenu.show(it.title, opts.toArray(new String[0]), which -> acts.get(which).run());
     }
 
     private Nuvio.Item findInContinue(Nuvio.Item it) {
@@ -2714,7 +2936,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private String remainingLine(Nuvio.Item it) {
-        if (it.durationMs <= 0) return it.meta();
+        if (!TraktClient.Logic.shouldShowRemainingTime(it.durationMs, it.progressPct)) return it.meta();
         long left = Math.max(0, it.durationMs - it.positionMs);
         return Nuvio.duration(left) + " left";
     }
@@ -2722,7 +2944,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private void showItem(Nuvio.Item it, String label) {
         String line = !TextUtils.isEmpty(it.episode) ? it.episode : it.meta();
         String remaining = null;
-        if (it.durationMs > 0) {
+        if (TraktClient.Logic.shouldShowRemainingTime(it.durationMs, it.progressPct)) {
             long left = Math.max(0, it.durationMs - it.positionMs);
             Calendar c = Calendar.getInstance();
             c.add(Calendar.MILLISECOND, (int) left);

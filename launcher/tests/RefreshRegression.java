@@ -291,6 +291,51 @@ public final class RefreshRegression {
         truth(!TraktClient.Logic.shouldUseTraktWatchlist(true, true, true), "reconnect-needed profile falls back to local watchlist");
         truth(!TraktClient.Logic.shouldUseTraktWatchlist(true, false, false), "unloaded Trakt watchlist falls back to local");
         truth(TraktClient.Logic.parseIsoUtcMs("2026-12-10T20:15:00.000Z") > 0L, "ISO UTC timestamp parsed");
+
+        // Phase 1b Milestone 3: write queue rate-limiting, Retry-After, optimistic rollback, last_activities diffing, % labels
+        equal(0L, TraktClient.Logic.computeWriteDelayMs(0L, 5000L, 1050L), "first write has zero delay");
+        equal(650L, TraktClient.Logic.computeWriteDelayMs(5000L, 5400L, 1050L), "consecutive write throttled to remaining interval");
+        equal(0L, TraktClient.Logic.computeWriteDelayMs(5000L, 6200L, 1050L), "write past interval has zero delay");
+        equal(5000L, TraktClient.Logic.parseRetryAfterMs("5"), "Retry-After seconds parsed to ms");
+        equal(30000L, TraktClient.Logic.parseRetryAfterMs("120"), "Retry-After clamped at 30s max");
+        equal(1000L, TraktClient.Logic.parseRetryAfterMs("0"), "Retry-After clamped at 1s min");
+        equal(2000L, TraktClient.Logic.parseRetryAfterMs("bad"), "invalid Retry-After falls back to 2s");
+
+        truth(TraktClient.Logic.shouldCheckActivities(0L, 10_000L), "first last_activities check allowed");
+        truth(!TraktClient.Logic.shouldCheckActivities(10_000L, 69_999L), "last_activities throttled under 60s");
+        truth(TraktClient.Logic.shouldCheckActivities(10_000L, 70_000L), "last_activities allowed at 60s");
+
+        TraktClient.Activities a1 = new TraktClient.Activities("t1|m1", "e1", "mw1", "w1");
+        TraktClient.Activities aSame = new TraktClient.Activities("t1|m1", "e1", "mw1", "w1");
+        TraktClient.ActivityDiff dSame = TraktClient.Logic.diffActivities(a1, aSame);
+        truth(!dSame.anyChanged(), "identical last_activities produces no-op diff");
+        TraktClient.ActivityDiff dPb = TraktClient.Logic.diffActivities(a1, new TraktClient.Activities("t2|m1", "e1", "mw1", "w1"));
+        truth(dPb.playbackChanged && !dPb.watchedChanged && !dPb.watchlistChanged, "playback-only change isolated");
+        TraktClient.ActivityDiff dWl = TraktClient.Logic.diffActivities(a1, new TraktClient.Activities("t1|m1", "e1", "mw1", "w2"));
+        truth(!dWl.playbackChanged && !dWl.watchedChanged && dWl.watchlistChanged, "watchlist-only change isolated");
+        TraktClient.ActivityDiff dEp = TraktClient.Logic.diffActivities(a1, new TraktClient.Activities("t1|m1", "e2", "mw1", "w1"));
+        truth(!dEp.playbackChanged && dEp.watchedChanged && !dEp.watchlistChanged, "watched-only change isolated");
+
+        equal("S03E07 \u00b7 The Dragon in Winter \u00b7 16%",
+                TraktClient.Logic.formatPausedSubtitle(3, 7, "The Dragon in Winter", 16.2),
+                "percentage-only episode paused subtitle has no remaining time");
+        equal("S03E07 \u00b7 16%",
+                TraktClient.Logic.formatPausedSubtitle(3, 7, "", 16.2),
+                "percentage-only episode paused subtitle without title");
+        equal("42% watched",
+                TraktClient.Logic.formatPausedSubtitle(0, 0, null, 41.7),
+                "percentage-only movie paused subtitle");
+        truth(!TraktClient.Logic.shouldShowRemainingTime(0L, 0.16f), "percentage-only item suppresses remaining time & done-by");
+        truth(TraktClient.Logic.shouldShowRemainingTime(3600_000L, 0f), "real duration allows remaining time & done-by");
+
+        Nuvio.Item wlItem = new Nuvio.Item(); wlItem.type = "movie"; wlItem.tmdbId = 555; wlItem.title = "Test Film";
+        List<Nuvio.Item> wlBase = java.util.Collections.singletonList(p1);
+        List<Nuvio.Item> wlAdded = TraktClient.Logic.applyOptimisticWatchlist(wlBase, wlItem, true);
+        equal(2, wlAdded.size(), "optimistic watchlist add prepends item");
+        equal("Test Film", wlAdded.get(0).title, "optimistic watchlist add puts item first");
+        List<Nuvio.Item> wlRolledBack = TraktClient.Logic.applyOptimisticWatchlist(wlAdded, wlItem, false);
+        equal(1, wlRolledBack.size(), "optimistic watchlist rollback restores prior size");
+        equal("Movie Old", wlRolledBack.get(0).title, "optimistic watchlist rollback preserves original item");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_CLIENT_ID, false), "Spotify client ID excluded by default");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_XPERIENCE_REV, true), "Xperience rev is transient");
         truth(!Updater.UPSTREAM_UPDATES_ENABLED, "upstream KC900 auto-updates disabled in Vesper OS");

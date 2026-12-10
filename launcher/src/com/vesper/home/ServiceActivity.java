@@ -313,24 +313,52 @@ public class ServiceActivity extends Activity {
             });
             card.setOnLongClickListener(v -> {
                 lastFocusedCard = card;
-                final boolean saved = Watchlist.contains(this, it);
+                final boolean traktOn = TraktClient.isConnected(this);
+                final boolean saved = traktOn ? TraktClient.isInCachedWatchlist(this, it) : Watchlist.contains(this, it);
                 final List<String> players = U.installedPlayerPkgs(this);
                 final String openLbl = "Open in " + U.playerLabel(this, U.playerPkg(this));
                 final boolean multi = players.size() > 1;
-                String[] opts = multi
-                        ? new String[] {"Details", openLbl, "Open with\u2026", saved ? "Remove from Watchlist" : "+ Add to Watchlist"}
-                        : new String[] {"Details", openLbl, saved ? "Remove from Watchlist" : "+ Add to Watchlist"};
-                glassMenu.show(it.title, opts, which -> {
-                    if (which == 0) details.show(it);
-                    else if (which == 1) Streaming.open(this, it);
-                    else if (multi && which == 2) {
+                final List<String> opts = new ArrayList<>();
+                final List<Runnable> acts = new ArrayList<>();
+                opts.add("Details");
+                acts.add(() -> details.show(it));
+                opts.add(openLbl);
+                acts.add(() -> Streaming.open(this, it));
+                if (multi) {
+                    opts.add("Open with\u2026");
+                    acts.add(() -> {
                         String[] pLabels = new String[players.size()];
                         for (int pi = 0; pi < players.size(); pi++) pLabels[pi] = U.playerLabel(this, players.get(pi));
                         glassMenu.show("Open with\u2026", pLabels, pi -> Streaming.openIn(this, it, players.get(pi)));
-                    } else {
+                    });
+                }
+                opts.add(saved ? "Remove from Watchlist" : "+ Add to Watchlist");
+                acts.add(() -> {
+                    if (!traktOn) {
                         Watchlist.toggle(this, it);
+                        return;
                     }
+                    final boolean nextIn = !saved;
+                    TraktClient.updateCachedWatchlist(this, it, nextIn);
+                    TraktClient.WriteCb cb = (ok, code) -> {
+                        if (!ok) {
+                            TraktClient.updateCachedWatchlist(this, it, saved);
+                            android.widget.Toast.makeText(this, "Couldn't update Trakt Watchlist", android.widget.Toast.LENGTH_SHORT).show();
+                        } else {
+                            android.widget.Toast.makeText(this, nextIn ? "Added to Trakt Watchlist" : "Removed from Trakt Watchlist",
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    };
+                    if (nextIn) TraktClient.addToWatchlist(this, it, cb);
+                    else TraktClient.removeFromWatchlist(this, it, cb);
                 });
+                if (traktOn && !"series".equalsIgnoreCase(it.type) && !"tv".equalsIgnoreCase(it.type)) {
+                    opts.add("Mark watched");
+                    acts.add(() -> TraktClient.markMovieWatched(this, it, (ok, code) ->
+                            android.widget.Toast.makeText(this, ok ? "Marked watched on Trakt" : "Couldn't mark watched on Trakt",
+                                    android.widget.Toast.LENGTH_SHORT).show()));
+                }
+                glassMenu.show(it.title, opts.toArray(new String[0]), which -> acts.get(which).run());
                 return true;
             });
             if (captionBox == null) {

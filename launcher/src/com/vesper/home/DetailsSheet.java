@@ -83,11 +83,11 @@ final class DetailsSheet {
 
     // Title view widgets
     private final LinearLayout titlePage;
-    private final TextView eyebrow, titleText, metaText, synopsis, scoreVal, scoreSub, closeBtnText, saveBtnText, playBtnText;
+    private final TextView eyebrow, titleText, metaText, synopsis, scoreVal, scoreSub, closeBtnText, saveBtnText, playBtnText, watchedBtnText;
     private final LinearLayout creditPill, scoreBox, actionsRow, castRow, simRow, castCol, simCol;
     private final TextView creditPillText;
     private final ImageView logoView;
-    private final LinearLayout playBtn, trailerBtn, saveBtn, closeBtn;
+    private final LinearLayout playBtn, trailerBtn, saveBtn, watchedBtn, seasonBtn, closeBtn;
 
     // Person view widgets
     private final LinearLayout personPage;
@@ -290,12 +290,29 @@ final class DetailsSheet {
         final TextView[] saveRef = new TextView[1];
         saveBtn = pill(false, -1, "+ Watchlist", saveRef, v -> {
             if (current != null && current.item != null) {
-                boolean saved = Watchlist.toggle(act, current.item);
-                updateSaveLabel(saved);
+                toggleWatchlistFromDetails(current.item);
             }
         });
         saveBtnText = saveRef[0];
         actionsRow.addView(saveBtn, lp(U.WRAP, V.dp(34), 10, 0, 0, 0));
+
+        final TextView[] watchRef = new TextView[1];
+        watchedBtn = pill(false, -1, "Mark watched", watchRef, v -> {
+            if (current != null && current.item != null) {
+                markWatchedFromDetails(current.item);
+            }
+        });
+        watchedBtnText = watchRef[0];
+        watchedBtn.setVisibility(View.GONE);
+        actionsRow.addView(watchedBtn, lp(U.WRAP, V.dp(34), 10, 0, 0, 0));
+
+        seasonBtn = pill(false, -1, "Mark season\u2026", null, v -> {
+            if (current != null && current.item != null) {
+                showMarkSeasonMenu(current.item);
+            }
+        });
+        seasonBtn.setVisibility(View.GONE);
+        actionsRow.addView(seasonBtn, lp(U.WRAP, V.dp(34), 10, 0, 0, 0));
 
         final TextView[] closeRef = new TextView[1];
         closeBtn = pill(false, -1, "Back", closeRef, v -> handleBack());
@@ -743,7 +760,8 @@ final class DetailsSheet {
         playBtnText.setText(Nuvio.Resume.useOwnLink(it.watchNext, it.positionMs, it.intentUri)
                 ? Nuvio.Resume.label(it.watchNextType, it.positionMs, U.nuvioLabel(act, it.pkg))
                 : "Open");
-        updateSaveLabel(Watchlist.contains(act, it));
+        updateSaveLabel(isSavedInWatchlist(it));
+        updateTraktButtons(it);
         playBtn.post(playBtn::requestFocus);
 
         final Context app = act.getApplicationContext();
@@ -780,7 +798,8 @@ final class DetailsSheet {
                     if (TextUtils.isEmpty(fullSynopsis)) synopsis.setText("No synopsis available.");
                     return;
                 }
-                updateSaveLabel(Watchlist.contains(act, it));
+                updateSaveLabel(isSavedInWatchlist(it));
+                updateTraktButtons(it);
                 applyDetails(it, d, token);
             });
         });
@@ -805,6 +824,104 @@ final class DetailsSheet {
         }
         if (pkgs.isEmpty()) { Streaming.open(act, it); return; }
         playerMenu.show("Open with\u2026", labels.toArray(new String[0]), which -> Streaming.openIn(act, it, pkgs.get(which)));
+    }
+
+    private boolean isSavedInWatchlist(Nuvio.Item it) {
+        if (TraktClient.isConnected(act)) return TraktClient.isInCachedWatchlist(act, it);
+        return Watchlist.contains(act, it);
+    }
+
+    private void updateTraktButtons(Nuvio.Item it) {
+        boolean connected = TraktClient.isConnected(act) && it != null;
+        if (!connected) {
+            watchedBtn.setVisibility(View.GONE);
+            seasonBtn.setVisibility(View.GONE);
+            return;
+        }
+        boolean isShow = "series".equalsIgnoreCase(it.type) || "tv".equalsIgnoreCase(it.type);
+        if (!isShow) {
+            watchedBtnText.setText("Mark watched");
+            watchedBtn.setVisibility(View.VISIBLE);
+            seasonBtn.setVisibility(View.GONE);
+        } else {
+            if (it.seasonNum > 0 && it.episodeNum > 0) {
+                watchedBtnText.setText(String.format(java.util.Locale.US, "Mark S%02dE%02d watched", it.seasonNum, it.episodeNum));
+                watchedBtn.setVisibility(View.VISIBLE);
+            } else {
+                watchedBtn.setVisibility(View.GONE);
+            }
+            seasonBtn.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void toggleWatchlistFromDetails(final Nuvio.Item it) {
+        if (!TraktClient.isConnected(act)) {
+            boolean saved = Watchlist.toggle(act, it);
+            updateSaveLabel(saved);
+            return;
+        }
+        final boolean wasIn = TraktClient.isInCachedWatchlist(act, it);
+        final boolean nextIn = !wasIn;
+        updateSaveLabel(nextIn);
+        TraktClient.updateCachedWatchlist(act, it, nextIn);
+        TraktClient.WriteCb cb = (ok, code) -> {
+            if (!ok) {
+                TraktClient.updateCachedWatchlist(act, it, wasIn);
+                if (open && current != null && current.item == it) updateSaveLabel(wasIn);
+                android.widget.Toast.makeText(act, "Couldn't update Trakt Watchlist", android.widget.Toast.LENGTH_SHORT).show();
+            } else {
+                android.widget.Toast.makeText(act, nextIn ? "Added to Trakt Watchlist" : "Removed from Trakt Watchlist",
+                        android.widget.Toast.LENGTH_SHORT).show();
+            }
+        };
+        if (nextIn) TraktClient.addToWatchlist(act, it, cb);
+        else TraktClient.removeFromWatchlist(act, it, cb);
+    }
+
+    private void markWatchedFromDetails(final Nuvio.Item it) {
+        final String prevLabel = watchedBtnText.getText().toString();
+        watchedBtnText.setText("\u2713 Marked watched");
+        TraktClient.WriteCb cb = (ok, code) -> {
+            if (!ok) {
+                if (open && current != null && current.item == it) watchedBtnText.setText(prevLabel);
+                android.widget.Toast.makeText(act, "Couldn't mark watched on Trakt", android.widget.Toast.LENGTH_SHORT).show();
+            } else {
+                android.widget.Toast.makeText(act, "Marked watched on Trakt", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        };
+        boolean isShow = "series".equalsIgnoreCase(it.type) || "tv".equalsIgnoreCase(it.type);
+        if (isShow && it.seasonNum > 0 && it.episodeNum > 0) {
+            TraktClient.markEpisodeWatched(act, it, it.seasonNum, it.episodeNum, cb);
+        } else if (!isShow) {
+            TraktClient.markMovieWatched(act, it, cb);
+        }
+    }
+
+    private void showMarkSeasonMenu(final Nuvio.Item it) {
+        final Context app = act.getApplicationContext();
+        U.IO.execute(() -> {
+            int count = TraktClient.fetchShowSeasonCount(app, it.tmdbId);
+            final int seasons = count > 0 ? count : Math.max(1, it.seasonNum);
+            U.MAIN.post(() -> {
+                if (!open || current == null || current.item != it) return;
+                String[] opts = new String[seasons];
+                for (int i = 0; i < seasons; i++) opts[i] = "Season " + (i + 1);
+                playerMenu.show("Mark season watched", opts, idx -> {
+                    final int sNum = idx + 1;
+                    playerMenu.show("Mark Season " + sNum + " of " + it.title + " watched?",
+                            new String[] {"Mark Season " + sNum + " watched", "Cancel"}, cIdx -> {
+                                if (cIdx != 0) return;
+                                android.widget.Toast.makeText(act, "Marking Season " + sNum + " watched\u2026",
+                                        android.widget.Toast.LENGTH_SHORT).show();
+                                TraktClient.markSeasonWatched(act, it, sNum, (ok, code) -> {
+                                    android.widget.Toast.makeText(act,
+                                            ok ? "Marked Season " + sNum + " watched on Trakt" : "Couldn't mark Season " + sNum + " watched",
+                                            android.widget.Toast.LENGTH_SHORT).show();
+                                });
+                            });
+                });
+            });
+        });
     }
 
     private void applyDetails(Nuvio.Item it, Streaming.Details d, final int token) {
