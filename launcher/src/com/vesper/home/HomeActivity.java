@@ -553,7 +553,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                         setShelvesOpen(false, true);
                         return true;
                     }
-                    if (code == KeyEvent.KEYCODE_DPAD_DOWN && f != null && f.getParent() == cwRow && f == cwRow.getChildAt(0)
+                    int wlPos = shelves.indexOf(wlRow);
+                    int curPos = f != null && f.getParent() instanceof LinearLayout ? shelves.indexOf(f.getParent()) : -1;
+                    if (code == KeyEvent.KEYCODE_DPAD_DOWN && curPos >= 0 && curPos + 1 == wlPos
+                            && f == ((ViewGroup) f.getParent()).getChildAt(0)
                             && shelfShown(wlBlock, wlRow) && wlRow.getChildCount() > 1 && WL_SWITCH.equals(wlRow.getChildAt(0).getTag())) {
                         wlRow.getChildAt(1).requestFocus();
                         return true;
