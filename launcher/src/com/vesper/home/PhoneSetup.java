@@ -383,6 +383,29 @@ final class PhoneSetup {
      * Normalizes a Live TV add-on URL: blank stays blank, auto-prepends https:// when scheme is omitted,
      * strips trailing slashes and /manifest.json, and returns null if the URL uses an unsupported scheme or contains spaces.
      */
+    /** Returns only the host component of a URL (never path, query, or auth token). */
+    static String extractHostOnly(String url) {
+        if (url == null || url.trim().isEmpty()) return "";
+        try {
+            String h = new java.net.URL(url.trim()).getHost();
+            return h == null ? "" : h;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** Returns a specific validation error when XperienceClient.Parser.normalizeBaseUrl rejects an input. */
+    static String explainXperienceUrlError(String raw) {
+        String v = raw == null ? "" : raw.trim();
+        if (v.matches(".*\\s+.*")) return "Xperience URL rejected: contains spaces.";
+        if (v.startsWith("http://")) return "Xperience URL rejected: plain http:// is not allowed (use https://).";
+        if (v.contains("://") && !v.startsWith("https://") && !v.startsWith("stremio://")) {
+            return "Xperience URL rejected: unsupported scheme (use https:// or stremio://).";
+        }
+        if (!v.contains(".")) return "Xperience URL rejected: missing a valid domain name.";
+        return "Xperience URL rejected: must be a valid https:// address.";
+    }
+
     static String normalizeLiveTvUrl(String raw) {
         if (raw == null) return "";
         String v = raw.trim().replaceAll("/+$", "");
@@ -428,18 +451,20 @@ final class PhoneSetup {
                 }
             }
         }
+        String xpHostSaved = "";
         if (o.has("xperience_url")) {
             String raw = o.optString("xperience_url", "").trim();
             if (!raw.isEmpty()) {
                 String norm = XperienceClient.Parser.normalizeBaseUrl(raw);
                 if (norm == null) {
-                    errors.add("Xperience add-on URL must be a valid https:// address.");
+                    errors.add(explainXperienceUrlError(raw));
                 } else {
                     ed.putString(U.P_XPERIENCE_URL, norm);
                     ed.putInt(U.P_XPERIENCE_REV, prefs.getInt(U.P_XPERIENCE_REV, 0) + 1);
                     XperienceClient.clearMemCache();
                     xpSaved = true;
-                    updated.add("Xperience URL");
+                    xpHostSaved = extractHostOnly(norm);
+                    updated.add(xpHostSaved.isEmpty() ? "Xperience URL" : "Xperience URL (" + xpHostSaved + ")");
                 }
             }
         }
@@ -576,6 +601,7 @@ final class PhoneSetup {
                 .put("saved", changeCount)
                 .put("tmdb_saved", tmdbSaved)
                 .put("xp_saved", xpSaved)
+                .put("xp_host", xpHostSaved)
                 .put("pl_saved", playlistSaved)
                 .put("xmltv_saved", guideSaved));
         if (!errors.isEmpty()) {
@@ -747,7 +773,8 @@ final class PhoneSetup {
     private String buildPage() {
         SharedPreferences p = U.prefs(app);
         String tmdbHint = maskSecret(p.getString("tmdb_key", ""));
-        String xpHint = maskSecret(p.getString(U.P_XPERIENCE_URL, ""));
+        String xpHost = extractHostOnly(p.getString(U.P_XPERIENCE_URL, ""));
+        boolean xpSet = !xpHost.isEmpty();
         int xpFolders = 0;
         for (XperienceClient.Collection c : XperienceClient.loadBundle(app).collections) xpFolders += c.folders.size();
         String liveTv = escHtml(p.getString(GuideActivity.P_SRC, ""));
@@ -804,8 +831,9 @@ final class PhoneSetup {
                 + "</ol></details>"
                 + "<label>Weather city (optional — leave blank for automatic)</label>"
                 + "<input id=wcity type=text autocomplete=off autocorrect=off spellcheck=false value='" + weatherCity + "' placeholder='e.g. Ghent, Belgium or Austin, TX'>"
-                + "<label>Xperience add-on URL (optional — /manifest.json auto-stripped)</label>"
-                + "<input id=xpurl type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false placeholder='" + escHtml(xpHint.isEmpty() ? "https://…/manifest.json" : xpHint + " — paste new to replace") + "'>"
+                + "<label>Xperience add-on URL (optional — /manifest.json auto-stripped)<span id=xpb class=ok" + (xpSet ? "" : " style='display:none'") + ">"
+                + escHtml(xpSet ? "Saved: " + xpHost : "") + "</span></label>"
+                + "<input id=xpurl type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false placeholder='" + escHtml(xpSet ? "Paste a new link to replace" : "https://…/manifest.json") + "'>"
                 + "<div style='margin-top:8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap'>"
                 + "<button type=button class='ghost filebtn'>Upload Xperience JSON<input id=xpfile type=file accept='.json,application/json' onchange='uploadXp(this.files[0]);this.value=\"\"'></button>"
                 + "<span id=xpst class=hint style='margin:0'>" + (xpFolders > 0 ? "\u2713 " + xpFolders + " folders loaded" : "collections.json or profile.json") + "</span></div>"
@@ -869,7 +897,7 @@ final class PhoneSetup {
                 + "const body={tmdb:tmdb.value,weather_city:wcity.value,xperience_url:xpurl.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
                 + "if(pl.value.trim())m.textContent='Checking your playlist on the TV\u2026';"
                 + "try{const r=await fetch(B+'/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
-                + "const d=await r.json();if(d.tmdb_saved)tmdb.value='';if(d.xp_saved)xpurl.value='';"
+                + "const d=await r.json();if(d.tmdb_saved)tmdb.value='';if(d.xp_saved){xpurl.value='';if(d.xp_host){xpb.textContent='Saved: '+d.xp_host;xpb.style.display='';xpurl.placeholder='Paste a new link to replace';}}"
                 + "if(d.pl_saved)pl.value='';if(d.xmltv_saved)xmltv.value='';plState(d);"
                 + "if(!r.ok){m.className='msg err';m.textContent=d.error||'Failed';return;}"
                 + "if(d.partial){m.className='msg warn';m.textContent=d.warn;return;}"

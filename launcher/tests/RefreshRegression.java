@@ -149,6 +149,13 @@ public final class RefreshRegression {
         equal("https://xperience-app.com/u/abc/catalog/Mixed/m1.json?k=1",
                 XperienceClient.Parser.buildEndpointUrl("https://xperience-app.com/u/abc?k=1", "/catalog/Mixed/m1.json"),
                 "buildEndpointUrl appends suffix before query string");
+        equal("xperience-app.com",
+                PhoneSetup.extractHostOnly("https://xperience-app.com/manifest/pid/secret-jwt/manifest.json"),
+                "extractHostOnly strips path and token");
+        truth(PhoneSetup.explainXperienceUrlError("http://xperience-app.com/m").contains("http://"),
+                "explainXperienceUrlError explains plain http rejection");
+        truth(PhoneSetup.explainXperienceUrlError("https://bad host.com/m").contains("spaces"),
+                "explainXperienceUrlError explains whitespace rejection");
 
         equal("https://cdn.xperience-app.com/covers/default/genres.spy.webp?v=7",
                 XperienceClient.Parser.resolveCoverUrl("https://cdn.xperience-app.com/covers/default/genres.spy.webp?v=7", "genres.spy"),
