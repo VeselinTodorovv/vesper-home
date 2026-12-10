@@ -52,6 +52,8 @@
         <package android:name="com.nuvio.app" />
         <package android:name="com.stremio.one" />
         <package android:name="com.stremio.android" />
+        <package android:name="io.gh.reisxd.tizentube.cobalt" />
+        <package android:name="com.spotify.tv.android" />
         <package android:name="com.xgimi.xhplayer" />
         <package android:name="com.xgimi.atmosphere" />
         <package android:name="com.google.android.tvlauncher" />

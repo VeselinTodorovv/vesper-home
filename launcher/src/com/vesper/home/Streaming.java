@@ -1290,11 +1290,17 @@ final class Streaming {
         }
     }
 
-    /** Opens a YouTube trailer, preferring SmartTube if installed, else the system YouTube app. */
+    /** Opens a YouTube trailer, preferring TizenTube Cobalt, then SmartTube, else the system YouTube app. */
     static boolean openTrailer(Context c, String youtubeKey) {
         if (TextUtils.isEmpty(youtubeKey)) return false;
         Uri uri = Uri.parse("https://www.youtube.com/watch?v=" + youtubeKey);
-        String[] preferred = {"com.teamsmart.videomanager.tv", "com.liskovsoft.smarttubetv2.beta", "com.liskovsoft.smarttubetv.beta", "com.google.android.youtube.tv"};
+        String[] preferred = {
+                "io.gh.reisxd.tizentube.cobalt",
+                "com.teamsmart.videomanager.tv",
+                "com.liskovsoft.smarttubetv2.beta",
+                "com.liskovsoft.smarttubetv.beta",
+                "com.google.android.youtube.tv"
+        };
         android.content.pm.PackageManager pm = c.getPackageManager();
         for (String pkg : preferred) {
             if (U.isInstalled(pm, pkg)) {

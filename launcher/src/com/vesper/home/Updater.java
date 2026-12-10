@@ -336,7 +336,11 @@ final class Updater {
         return U.prefs(c).getString(K_LATEST, "");
     }
 
+    /** Upstream KC900/vesper-home auto-updates are disabled in the Vesper OS fork. */
+    static final boolean UPSTREAM_UPDATES_ENABLED = false;
+
     static boolean hasUpdate(Context c) {
+        if (!UPSTREAM_UPDATES_ENABLED) return false;
         if (!U.prefs(c).getBoolean(U.P_AUTO_UPD_CHECK, true) && TextUtils.isEmpty(latestRelease(c))) return false;
         return Meta.isNewerVersion(currentVersion(c), latestRelease(c));
     }
@@ -349,6 +353,13 @@ final class Updater {
      * Returns {@code true} if a check was started (callback will fire), or {@code false} if skipped.
      */
     static boolean check(Context c, final boolean manual, final CheckCb cb) {
+        if (!UPSTREAM_UPDATES_ENABLED) {
+            if (manual && cb != null) {
+                final String cur = currentVersion(c.getApplicationContext());
+                U.MAIN.post(() -> cb.onResult(true, false, cur));
+            }
+            return false;
+        }
         final Context app = c.getApplicationContext();
         SharedPreferences p = U.prefs(app);
         if (!manual && !p.getBoolean(U.P_AUTO_UPD_CHECK, true)) return false;
@@ -387,6 +398,10 @@ final class Updater {
 
     /** Refreshes latest release metadata, downloads the APK, verifies ZIP magic + SHA-256, and opens Android's installer. */
     static void downloadAndInstall(final Activity act, final DownloadCb cb) {
+        if (!UPSTREAM_UPDATES_ENABLED) {
+            if (cb != null) U.MAIN.post(() -> cb.onError("Upstream auto-updates are disabled in Vesper OS."));
+            return;
+        }
         if (downloading || act == null) return;
         final Context app = act.getApplicationContext();
         SharedPreferences p = U.prefs(app);
