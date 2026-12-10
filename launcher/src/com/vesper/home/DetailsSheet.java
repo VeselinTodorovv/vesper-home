@@ -668,10 +668,22 @@ final class DetailsSheet {
         overlay.animate().alpha(0f).setDuration(180).withEndAction(() -> {
             if (!open) {
                 host.removeView(overlay);
+                releaseBitmaps();
                 if (onDismiss != null) onDismiss.run();
             }
         }).start();
         card.animate().scaleX(0.96f).scaleY(0.96f).setDuration(180).start();
+    }
+
+    /** Drops retained backdrop, logo, cast, and similar-title bitmaps when the sheet is closed. */
+    void releaseBitmaps() {
+        if (open) return;
+        cardArt.setImageDrawable(null);
+        logoView.setImageDrawable(null);
+        personPhoto.setImageDrawable(null);
+        castRow.removeAllViews();
+        simRow.removeAllViews();
+        personCreditsRow.removeAllViews();
     }
 
     private String backLabel() {

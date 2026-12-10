@@ -248,7 +248,19 @@ public class ServiceActivity extends Activity {
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             Img.clear();
             if (wall != null) wall.releaseBitmaps();
+            if (details != null) details.releaseBitmaps();
         }
+    }
+
+    @Override protected void onDestroy() {
+        U.MAIN.removeCallbacks(showPending);
+        if (wall != null) wall.releaseBitmaps();
+        if (details != null) {
+            details.dismiss();
+            details.releaseBitmaps();
+        }
+        if (grid != null) grid.removeAllViews();
+        super.onDestroy();
     }
 
     private LinearLayout.LayoutParams lpm(int w, int h, float l, float t, float r, float b) {

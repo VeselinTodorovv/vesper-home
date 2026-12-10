@@ -405,6 +405,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         Img.clear();
         XperienceClient.clearMemCache();
         liveWallBitmap = null;
+        if (detailsSheet != null && !detailsSheet.isOpen()) detailsSheet.releaseBitmaps();
         U.MAIN.removeCallbacks(idleTick);
         U.MAIN.removeCallbacks(traktIdleTick);
         U.MAIN.removeCallbacks(resumeWall);
@@ -427,6 +428,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             Img.clear();
             XperienceClient.clearMemCache();
             liveWallBitmap = null;
+            if (detailsSheet != null && !detailsSheet.isOpen()) detailsSheet.releaseBitmaps();
             if (wall != null) {
                 wall.releaseBitmaps();
                 wallCleared = true;
@@ -2248,7 +2250,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             bar.addView(fill, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
             t.addView(bar, U.flp(U.MATCH, V.dp(2.5f), Gravity.BOTTOM, 7, 0, 7, 3));
         }
-        String art = !TextUtils.isEmpty(it.thumb) ? it.thumb : (!TextUtils.isEmpty(it.poster) ? Img.sized(it.poster, "w300") : it.posterTall);
+        String art = !TextUtils.isEmpty(it.thumb) ? Img.sized(it.thumb, "w300")
+                : (!TextUtils.isEmpty(it.poster) ? Img.sized(it.poster, "w300") : it.posterTall);
         if (!TextUtils.isEmpty(art)) loadArt(iv, art, tw);
         wrap.addView(t, new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
 
@@ -2352,7 +2355,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 addToRow(wlRow, wrap);
             }
         } else {
-            for (final Nuvio.Item it : saved) {
+            int wlLimit = Math.min(saved.size(), 25);
+            for (int wi = 0; wi < wlLimit; wi++) {
+                final Nuvio.Item it = saved.get(wi);
                 final Nuvio.Item cwInit = findInContinue(it);
                 final float cwProg = cwInit != null ? cwInit.progress() : 0f;
                 FrameLayout wrap = makeTitleCard(it, "Watchlist", cwProg, () -> showWatchlistMenu(it), this::applyFyPendingOnLeave);
