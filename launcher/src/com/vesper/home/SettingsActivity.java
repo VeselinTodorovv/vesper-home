@@ -432,6 +432,7 @@ public class SettingsActivity extends Activity {
     private boolean isInDetail(View v) { return isDescendantOf(v, detailCol); }
 
     @Override public void onBackPressed() {
+        if (spotifyOverlay != null) { closeSpotifySignIn(); return; }
         if (traktOverlay != null) { closeTraktSignIn(); return; }
         if (avatarOverlay != null) { closeAvatarOverlay(); return; }
         if (phoneOverlay != null) { closePhoneSetup(); return; }
@@ -448,6 +449,7 @@ public class SettingsActivity extends Activity {
         closeAvatarOverlay();
         closePhoneSetup();
         closeTraktSignIn();
+        closeSpotifySignIn();
         super.onDestroy();
     }
 
@@ -1193,6 +1195,10 @@ public class SettingsActivity extends Activity {
         action(profLabel, "Sign this profile into Trakt via QR device code (tokens are stored per profile)",
                 this::traktStatusLabel, this::onTraktRowClick);
         section("SPOTIFY & NOW PLAYING");
+        String spLabel = (activeProf != null && Profiles.list(this).size() > 1)
+                ? "Spotify (" + activeProf.name + ")" : "Spotify";
+        action(spLabel, "Sign this profile into Spotify via QR PKCE (tokens are stored per profile)",
+                this::spotifyStatusLabel, this::onSpotifyRowClick);
         action("Now Playing access",
                 "Uses MediaSessionManager only for Spotify (never reads notification contents). ADB: "
                         + MediaBridgeService.ADB_GRANT_CMD,
@@ -2143,6 +2149,199 @@ public class SettingsActivity extends Activity {
                         }
                     }
                 });
+    }
+
+    // ------------------------------------------------------------------ Spotify PKCE Sign-In (per profile)
+
+    private FrameLayout spotifyOverlay;
+    private View spotifyReturnFocus;
+    private PhoneSetup spotifyAuthSetup;
+    private int spotifyAuthToken;
+    private Runnable spotifyExpireTick;
+
+    private String spotifyStatusLabel() {
+        if (!SpotifyClient.hasClientId(this)) return "Client ID needed";
+        if (SpotifyClient.needsReconnect(this)) return "Reconnect needed";
+        if (SpotifyClient.isSignedIn(this)) {
+            String u = SpotifyClient.username(this);
+            return TextUtils.isEmpty(u) ? "Connected" : u;
+        }
+        return "Connect \u203a";
+    }
+
+    private void onSpotifyRowClick() {
+        if (!SpotifyClient.hasClientId(this)) {
+            say("Add your Spotify Client ID in Phone setup (QR) first", Toast.LENGTH_LONG);
+            showPhoneSetup();
+            return;
+        }
+        if (SpotifyClient.needsReconnect(this)) {
+            showSpotifySignIn();
+            return;
+        }
+        if (SpotifyClient.isSignedIn(this)) {
+            String u = SpotifyClient.username(this);
+            String title = TextUtils.isEmpty(u) ? "Spotify account" : "Spotify \u00b7 " + u;
+            glassMenu.show(title, new String[] {"Refresh token now", "Disconnect Spotify"}, which -> {
+                final android.content.Context app = getApplicationContext();
+                if (which == 0) {
+                    say("Refreshing Spotify token\u2026", Toast.LENGTH_SHORT);
+                    U.IO.execute(() -> {
+                        boolean ok = SpotifyClient.refreshNow(app);
+                        if (ok) SpotifyClient.fetchProfileInfo(app);
+                        U.MAIN.post(() -> {
+                            if (isDestroyed()) return;
+                            refreshAll();
+                            say(ok ? "Spotify token refreshed" : "Couldn't refresh Spotify token", Toast.LENGTH_SHORT);
+                        });
+                    });
+                } else if (which == 1) {
+                    SpotifyClient.disconnect(app);
+                    refreshAll();
+                    say("Spotify disconnected", Toast.LENGTH_SHORT);
+                }
+            });
+            return;
+        }
+        showSpotifySignIn();
+    }
+
+    private void showSpotifySignIn() {
+        closeSpotifySignIn();
+        final int tok = ++spotifyAuthToken;
+        spotifyReturnFocus = getCurrentFocus();
+        for (int i = 0; i < rootView.getChildCount(); i++) {
+            View ch = rootView.getChildAt(i);
+            if (ch instanceof ViewGroup) ((ViewGroup) ch).setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
+
+        final FrameLayout ov = new FrameLayout(this);
+        ov.setBackgroundColor(0xB805070C);
+        ov.setClickable(true);
+        ov.setFocusable(false);
+        ov.setOnClickListener(v -> closeSpotifySignIn());
+
+        LinearLayout card = U.col(this);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(V.dp(26), V.dp(22), V.dp(26), V.dp(22));
+        GradientDrawable cardBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[] {0xF2161B28, 0xF20C0F18});
+        cardBg.setCornerRadius(V.dpf(22));
+        cardBg.setStroke(Math.max(1, V.dp(1)), 0x45FFFFFF);
+        card.setBackground(cardBg);
+
+        Profiles.Profile activeProf = Profiles.active(this);
+        String heading = (activeProf != null && Profiles.list(this).size() > 1)
+                ? "Sign in to Spotify (" + activeProf.name + ")" : "Sign in to Spotify";
+        TextView title = V.text(this, heading, 15f, 700, V.TEXT);
+        card.addView(title, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 4));
+        TextView sub = V.text(this, "Scan this QR code on your phone (same Wi-Fi) to sign in securely with Spotify PKCE",
+                10.5f, 400, U.alpha(V.TEXT, 0.75f));
+        sub.setGravity(Gravity.CENTER);
+        card.addView(sub, U.llp(U.MATCH, U.WRAP, 0, 0, 0, 14));
+
+        final FrameLayout qrWrap = new FrameLayout(this);
+        qrWrap.setPadding(V.dp(10), V.dp(10), V.dp(10), V.dp(10));
+        qrWrap.setBackground(V.shape(0xFFFFFFFF, 14, 0));
+        final ImageView qrImg = new ImageView(this);
+        qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrWrap.addView(qrImg, new FrameLayout.LayoutParams(V.dp(168), V.dp(168)));
+        qrWrap.setVisibility(View.INVISIBLE);
+        card.addView(qrWrap, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 12));
+
+        final TextView urlView = V.text(this, "", 10.5f, 600, U.alpha(V.TEXT, 0.85f));
+        urlView.setGravity(Gravity.CENTER);
+        card.addView(urlView, U.llp(U.MATCH, U.WRAP, 0, 0, 0, 8));
+
+        final TextView statusView = V.text(this, "Starting local sign-in server\u2026", 10.5f, 600, accent);
+        statusView.setGravity(Gravity.CENTER);
+        card.addView(statusView, U.llp(U.MATCH, U.WRAP, 0, 0, 0, 14));
+
+        final TextView cancelBtn = V.text(this, "Cancel", 11.5f, 600, V.TEXT);
+        cancelBtn.setPadding(V.dp(24), V.dp(9), V.dp(24), V.dp(9));
+        cancelBtn.setFocusable(true);
+        cancelBtn.setFocusableInTouchMode(true);
+        GradientDrawable cFoc = V.shape(0x28FFFFFF, 16, 0);
+        cFoc.setStroke(Math.max(1, V.dp(1.5f)), V.FOCUS);
+        cancelBtn.setBackground(cFoc);
+        cancelBtn.setOnClickListener(v -> closeSpotifySignIn());
+        card.addView(cancelBtn, U.llp(U.WRAP, U.WRAP, 0, 0, 0, 0));
+
+        ov.addView(card, new FrameLayout.LayoutParams(V.dp(430), U.WRAP, Gravity.CENTER));
+        float top = 0f;
+        for (int i = 0; i < rootView.getChildCount(); i++) top = Math.max(top, rootView.getChildAt(i).getZ());
+        ov.setOutlineProvider(null);
+        ov.setTranslationZ(top + 2f);
+        rootView.addView(ov, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        ov.bringToFront();
+        spotifyOverlay = ov;
+        cancelBtn.post(cancelBtn::requestFocus);
+
+        final PhoneSetup srv = new PhoneSetup(this, null);
+        spotifyAuthSetup = srv;
+        String qrUrl = srv.startSpotifyAuth(new PhoneSetup.SpotifyAuthListener() {
+            @Override public void onStatus(String st) {
+                if (tok != spotifyAuthToken || spotifyOverlay == null || isDestroyed()) return;
+                statusView.setText(st);
+            }
+            @Override public void onComplete(boolean ok, String displayName, String err) {
+                if (tok != spotifyAuthToken || spotifyOverlay == null || isDestroyed()) return;
+                if (ok) {
+                    String lbl = TextUtils.isEmpty(displayName) ? "Connected!" : "Signed in as " + displayName;
+                    statusView.setText("\u2713  " + lbl);
+                    cancelBtn.setText("Done");
+                    refreshAll();
+                    say("Spotify " + lbl, Toast.LENGTH_SHORT);
+                    U.MAIN.postDelayed(() -> {
+                        if (tok == spotifyAuthToken) closeSpotifySignIn();
+                    }, 1500);
+                } else {
+                    statusView.setText(TextUtils.isEmpty(err) ? "Spotify sign-in failed. Try again." : err);
+                }
+            }
+        });
+        if (qrUrl == null) {
+            statusView.setText("Couldn't start local Wi-Fi server. Check TV network connection.");
+            return;
+        }
+        try {
+            qrImg.setImageBitmap(QrCode.toBitmap(qrUrl, V.dp(168)));
+            qrWrap.setVisibility(View.VISIBLE);
+        } catch (Throwable ignored) {}
+        urlView.setText(qrUrl);
+        statusView.setText("Waiting for Spotify sign-in\u2026");
+
+        spotifyExpireTick = () -> {
+            if (tok != spotifyAuthToken || spotifyOverlay == null || isDestroyed()) return;
+            statusView.setText("Sign-in expired (5 min). Press Cancel and try again.");
+            if (spotifyAuthSetup != null) spotifyAuthSetup.stop();
+        };
+        U.MAIN.postDelayed(spotifyExpireTick, SpotifyClient.PENDING_AUTH_TTL_MS);
+    }
+
+    private void closeSpotifySignIn() {
+        spotifyAuthToken++;
+        if (spotifyExpireTick != null) {
+            U.MAIN.removeCallbacks(spotifyExpireTick);
+            spotifyExpireTick = null;
+        }
+        if (spotifyAuthSetup != null) {
+            spotifyAuthSetup.stop();
+            spotifyAuthSetup = null;
+        }
+        if (spotifyOverlay != null) {
+            if (spotifyOverlay.getParent() == rootView) rootView.removeView(spotifyOverlay);
+            spotifyOverlay = null;
+            for (int i = 0; i < rootView.getChildCount(); i++) {
+                View ch = rootView.getChildAt(i);
+                if (ch instanceof ViewGroup) ((ViewGroup) ch).setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            }
+            if (spotifyReturnFocus != null) {
+                final View rf = spotifyReturnFocus;
+                spotifyReturnFocus = null;
+                rf.post(rf::requestFocus);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ Trakt Device Code Sign-In (per profile)

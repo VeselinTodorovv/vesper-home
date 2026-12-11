@@ -46,6 +46,11 @@ final class PhoneSetup {
         default void onStatus(String status) {}
     }
 
+    interface SpotifyAuthListener {
+        void onStatus(String status);
+        void onComplete(boolean ok, String displayName, String error);
+    }
+
     static final int MAX_BODY = 5 * 1024 * 1024;
     /** A backup with up to 6 photos (512 px PNGs, base64) can pass 5 MB; only Restore may send this much. */
     static final int MAX_RESTORE_BODY = 16 * 1024 * 1024;
@@ -80,6 +85,10 @@ final class PhoneSetup {
     private volatile boolean phoneConnected;
     private String token = "";
     private String url = "";
+    private String boundIp = "";
+    private int boundPort;
+    private volatile SpotifyClient.PendingAuth spotifyPending;
+    private volatile SpotifyAuthListener spotifyAuthListener;
 
     PhoneSetup(Context ctx, Listener listener) {
         this.app = ctx.getApplicationContext();
@@ -115,7 +124,9 @@ final class PhoneSetup {
             server = ss;
             phoneConnected = false;
             running = true;
-            url = "http://" + ip + ":" + ss.getLocalPort() + "/" + token;
+            boundIp = ip;
+            boundPort = ss.getLocalPort();
+            url = "http://" + ip + ":" + boundPort + "/" + token;
             final ServerSocket listen = ss;
             final ThreadPoolExecutor workerPool = exec;
             Thread t = new Thread(() -> acceptLoop(listen, workerPool), "vesper-phone-setup");
@@ -129,8 +140,25 @@ final class PhoneSetup {
         }
     }
 
+    /** Starts an ephemeral LAN server for Spotify PKCE sign-in and returns the short QR URL, or null if offline. */
+    synchronized String startSpotifyAuth(SpotifyAuthListener cb) {
+        if (!SpotifyClient.hasClientId(app)) return null;
+        String base = start();
+        if (base == null) return null;
+        SpotifyClient.PendingAuth p = SpotifyClient.createPendingAuth(boundIp, boundPort);
+        if (p == null) {
+            stop();
+            return null;
+        }
+        spotifyPending = p;
+        spotifyAuthListener = cb;
+        return base + "/spotify/start";
+    }
+
     synchronized void stop() {
         running = false;
+        spotifyPending = null;
+        spotifyAuthListener = null;
         ServerSocket ss = server;
         server = null;
         if (ss != null) try { ss.close(); } catch (Throwable ignored) {}
@@ -187,6 +215,10 @@ final class PhoneSetup {
             int qIdx = rawTarget.indexOf('?');
             String path = qIdx >= 0 ? rawTarget.substring(0, qIdx) : rawTarget;
             String query = qIdx >= 0 ? rawTarget.substring(qIdx + 1) : "";
+            if ("GET".equals(method) && "/spotify/callback".equals(path) && spotifyPending != null) {
+                handleSpotifyCallback(out, query);
+                return;
+            }
             String prefix = "/" + token;
             if (!path.equals(prefix) && !path.startsWith(prefix + "/")) {
                 if ("/favicon.ico".equals(path) || "/apple-touch-icon.png".equals(path)) {
@@ -204,6 +236,8 @@ final class PhoneSetup {
                     emitStatus("Phone connected");
                 }
                 sendText(out, 200, "text/html; charset=utf-8", buildPage());
+            } else if ("GET".equals(method) && "/spotify/start".equals(sub) && spotifyPending != null) {
+                handleSpotifyStart(out);
             } else if ("GET".equals(method) && "/apps".equals(sub)) {
                 sendJson(out, 200, buildAppsJson());
             } else if ("GET".equals(method) && "/icon".equals(sub)) {
@@ -430,7 +464,7 @@ final class PhoneSetup {
         List<String> errors = new ArrayList<>();
         String extraNote = "";
         List<String> notes = new ArrayList<>();
-        boolean tmdbSaved = false, playlistSaved = false, playlistFailed = false, guideSaved = false, xpSaved = false, traktSaved = false;
+        boolean tmdbSaved = false, playlistSaved = false, playlistFailed = false, guideSaved = false, xpSaved = false, traktSaved = false, spotifySaved = false;
 
         if (o.has("tmdb")) {
             String v = cleanTmdbKey(o.optString("tmdb", ""));
@@ -477,6 +511,18 @@ final class PhoneSetup {
                     ed.putString(U.P_TRAKT_CLIENT_ID, raw);
                     traktSaved = true;
                     updated.add("Trakt Client ID");
+                }
+            }
+        }
+        if (o.has("spotify_client_id")) {
+            String raw = o.optString("spotify_client_id", "").trim();
+            if (!raw.isEmpty()) {
+                if (raw.matches(".*\\s+.*") || raw.length() < 16) {
+                    errors.add("Spotify Client ID looks invalid (no spaces, at least 16 characters).");
+                } else {
+                    ed.putString(U.P_SPOTIFY_CLIENT_ID, raw);
+                    spotifySaved = true;
+                    updated.add("Spotify Client ID");
                 }
             }
         }
@@ -615,6 +661,7 @@ final class PhoneSetup {
                 .put("xp_saved", xpSaved)
                 .put("xp_host", xpHostSaved)
                 .put("trakt_saved", traktSaved)
+                .put("spotify_saved", spotifySaved)
                 .put("pl_saved", playlistSaved)
                 .put("xmltv_saved", guideSaved));
         if (!errors.isEmpty()) {
@@ -751,6 +798,80 @@ final class PhoneSetup {
         return pkg;
     }
 
+    private void handleSpotifyStart(OutputStream out) throws Exception {
+        SpotifyClient.PendingAuth p = spotifyPending;
+        if (p == null || p.used || System.currentTimeMillis() > p.expiresAtMs) {
+            sendText(out, 410, "text/html; charset=utf-8",
+                    spotifyResultPage("Sign-in link expired", "Open Spotify sign-in again on your TV to get a fresh QR code.", true));
+            return;
+        }
+        String cid = SpotifyClient.clientId(app);
+        String authUrl = SpotifyClient.Logic.buildAuthorizeUrl(
+                cid, SpotifyClient.REDIRECT_URI, p.challenge, p.state, SpotifyClient.SCOPES);
+        if (authUrl.isEmpty()) {
+            sendText(out, 500, "text/html; charset=utf-8",
+                    spotifyResultPage("Configuration error", "Spotify Client ID is missing on the TV.", true));
+            return;
+        }
+        final SpotifyAuthListener cb = spotifyAuthListener;
+        if (cb != null) U.MAIN.post(() -> cb.onStatus("Approve Spotify access on your phone\u2026"));
+        byte[] hdr = ("HTTP/1.1 302 Found\r\n"
+                + "Location: " + authUrl + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Content-Length: 0\r\n"
+                + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        out.write(hdr);
+        out.flush();
+    }
+
+    private void handleSpotifyCallback(OutputStream out, String query) throws Exception {
+        final SpotifyClient.PendingAuth p = spotifyPending;
+        final SpotifyAuthListener cb = spotifyAuthListener;
+        String recvState = queryParam(query, "state");
+        String oauthErr = queryParam(query, "error");
+        final String code = queryParam(query, "code");
+
+        if (p == null || !SpotifyClient.Logic.validateCallbackState(
+                recvState, p.state, System.currentTimeMillis(), p.expiresAtMs, p.used)) {
+            sendText(out, 400, "text/html; charset=utf-8",
+                    spotifyResultPage("Invalid or expired sign-in", "Please close this tab and start Spotify sign-in again on your TV.", true));
+            if (cb != null) U.MAIN.post(() -> cb.onComplete(false, "", "Sign-in session expired or state mismatch."));
+            return;
+        }
+        p.used = true;
+        if (!oauthErr.isEmpty()) {
+            String msg = "access_denied".equals(oauthErr) ? "Sign-in was cancelled on Spotify." : ("Spotify returned: " + oauthErr);
+            sendText(out, 200, "text/html; charset=utf-8", spotifyResultPage("Sign-in cancelled", msg, true));
+            if (cb != null) U.MAIN.post(() -> cb.onComplete(false, "", msg));
+            return;
+        }
+        if (code.isEmpty()) {
+            sendText(out, 400, "text/html; charset=utf-8",
+                    spotifyResultPage("Missing code", "Spotify did not return an authorization code.", true));
+            if (cb != null) U.MAIN.post(() -> cb.onComplete(false, "", "Missing authorization code from Spotify."));
+            return;
+        }
+        sendText(out, 200, "text/html; charset=utf-8",
+                spotifyResultPage("Almost done!", "Finishing Spotify sign-in on your TV. You can close this tab now.", false));
+        if (cb != null) U.MAIN.post(() -> cb.onStatus("Completing sign-in on your TV\u2026"));
+        U.IO.execute(() -> {
+            final SpotifyClient.AuthOutcome res = SpotifyClient.exchangeAuthCode(app, code, p.verifier);
+            if (cb != null) U.MAIN.post(() -> cb.onComplete(res.ok, res.displayName, res.error));
+        });
+    }
+
+    private static String spotifyResultPage(String heading, String body, boolean isError) {
+        return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                + "<title>Vesper OS \u2014 Spotify</title><style>"
+                + "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#07090f;color:#eef2ff;"
+                + "font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:24px}"
+                + ".card{max-width:420px;width:100%;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);"
+                + "border-radius:18px;padding:24px;box-sizing:border-box}"
+                + "h1{margin:0 0 10px;font-size:18px;color:" + (isError ? "#ff8a80" : "#8be29b") + "}"
+                + "p{margin:0;font-size:14px;line-height:1.5;color:rgba(238,242,255,.82)}"
+                + "</style></head><body><div class=card><h1>" + escHtml(heading) + "</h1><p>" + escHtml(body) + "</p></div></body></html>";
+    }
+
     private void emit(final String msg) {
         if (listener != null) U.MAIN.post(() -> listener.onEvent(msg));
     }
@@ -789,6 +910,7 @@ final class PhoneSetup {
         String xpHost = extractHostOnly(p.getString(U.P_XPERIENCE_URL, ""));
         boolean xpSet = !xpHost.isEmpty();
         boolean traktSet = !p.getString(U.P_TRAKT_CLIENT_ID, "").trim().isEmpty();
+        boolean spotifySet = !p.getString(U.P_SPOTIFY_CLIENT_ID, "").trim().isEmpty();
         int xpFolders = 0;
         for (XperienceClient.Collection c : XperienceClient.loadBundle(app).collections) xpFolders += c.folders.size();
         String liveTv = escHtml(p.getString(GuideActivity.P_SRC, ""));
@@ -854,6 +976,8 @@ final class PhoneSetup {
                 + "<div id=xpmsg class=msg style='min-height:0'></div>"
                 + "<label>Trakt Client ID (optional — global, no secret needed)<span id=tkb class=ok" + (traktSet ? "" : " style='display:none'") + ">Saved</span></label>"
                 + "<input id=traktid type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false placeholder='" + escHtml(traktSet ? "Paste a new Client ID to replace" : "Paste your Trakt Client ID") + "'>"
+                + "<label>Spotify Client ID (optional — global, PKCE public client)<span id=spb class=ok" + (spotifySet ? "" : " style='display:none'") + ">Saved</span></label>"
+                + "<input id=spotifyid type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false placeholder='" + escHtml(spotifySet ? "Paste a new Client ID to replace" : "Paste your Spotify Client ID") + "'>"
                 + "<details" + (advOpen ? " open" : "") + " style='margin-top:14px'><summary>Advanced (Live TV &amp; NextDNS)</summary>"
                 + "<label>Live TV add-on URL (optional)</label>"
                 + "<input id=livetv type=text autocomplete=off autocapitalize=none autocorrect=off spellcheck=false value='" + liveTv + "' placeholder='your-worker.workers.dev'>"
@@ -910,11 +1034,12 @@ final class PhoneSetup {
                 + "const m=document.getElementById('cmsg'),btn=document.getElementById('savebtn');"
                 + "if(btn.disabled)return;btn.disabled=true;btn.style.opacity='.6';"
                 + "m.className='msg';m.textContent='Saving…';"
-                + "const body={tmdb:tmdb.value,weather_city:wcity.value,xperience_url:xpurl.value,trakt_client_id:traktid.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
+                + "const body={tmdb:tmdb.value,weather_city:wcity.value,xperience_url:xpurl.value,trakt_client_id:traktid.value,spotify_client_id:spotifyid.value,livetv:livetv.value,playlist:pl.value,xmltv:xmltv.value,nextdns_id:ndid.value};"
                 + "if(pl.value.trim())m.textContent='Checking your playlist on the TV\u2026';"
                 + "try{const r=await fetch(B+'/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
                 + "const d=await r.json();if(d.tmdb_saved)tmdb.value='';if(d.xp_saved){xpurl.value='';if(d.xp_host){xpb.textContent='Saved: '+d.xp_host;xpb.style.display='';xpurl.placeholder='Paste a new link to replace';}}"
                 + "if(d.trakt_saved){traktid.value='';tkb.style.display='';traktid.placeholder='Paste a new Client ID to replace';}"
+                + "if(d.spotify_saved){spotifyid.value='';spb.style.display='';spotifyid.placeholder='Paste a new Client ID to replace';}"
                 + "if(d.pl_saved)pl.value='';if(d.xmltv_saved)xmltv.value='';plState(d);"
                 + "if(!r.ok){m.className='msg err';m.textContent=d.error||'Failed';return;}"
                 + "if(d.partial){m.className='msg warn';m.textContent=d.warn;return;}"
