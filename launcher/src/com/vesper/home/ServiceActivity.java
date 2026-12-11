@@ -254,13 +254,27 @@ public class ServiceActivity extends Activity {
 
     @Override protected void onDestroy() {
         U.MAIN.removeCallbacks(showPending);
+        if (titleLogo != null) titleLogo.setImageDrawable(null);
         if (wall != null) wall.releaseBitmaps();
         if (details != null) {
             details.dismiss();
             details.releaseBitmaps();
         }
-        if (grid != null) grid.removeAllViews();
+        if (grid != null) {
+            clearImageViews(grid);
+            grid.removeAllViews();
+        }
+        if (isFinishing()) Img.clear();
         super.onDestroy();
+    }
+
+    private static void clearImageViews(View v) {
+        if (v instanceof ImageView) {
+            ((ImageView) v).setImageDrawable(null);
+        } else if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) clearImageViews(vg.getChildAt(i));
+        }
     }
 
     private LinearLayout.LayoutParams lpm(int w, int h, float l, float t, float r, float b) {

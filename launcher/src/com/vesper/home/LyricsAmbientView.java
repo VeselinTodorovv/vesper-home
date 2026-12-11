@@ -40,6 +40,7 @@ final class LyricsAmbientView extends FrameLayout {
     interface OnExit { void onExit(); }
 
     private final OnExit onExit;
+    private Runnable onHidden;
     private final ImageView bgIv;
     private final View tintScrim;
     private final LinearLayout stage;
@@ -254,12 +255,15 @@ final class LyricsAmbientView extends FrameLayout {
         stage.addView(rightPane, new LinearLayout.LayoutParams(0, U.MATCH, 0.57f));
     }
 
+    void setOnHidden(Runnable r) { onHidden = r; }
+
     boolean isOpen() { return open; }
 
     void show(MediaBridgeService.Snapshot snap) {
         if (snap == null || !snap.isActive()) return;
         boolean wasOpen = open;
         open = true;
+        if (tintScrim.getBackground() == null) applyTintScrim(0xFF141B2D);
         setVisibility(View.VISIBLE);
         bringToFront();
         setTranslationZ(V.dpf(24));
@@ -279,8 +283,13 @@ final class LyricsAmbientView extends FrameLayout {
     }
 
     void hide(boolean animateOut) {
-        if (!open && getVisibility() == View.GONE) return;
+        if (!open && getVisibility() == View.GONE) {
+            releaseBitmaps();
+            return;
+        }
         open = false;
+        fetchGen++;
+        artGen++;
         U.MAIN.removeCallbacks(syncTick);
         U.MAIN.removeCallbacks(burnInTick);
         stopVinyl();
@@ -293,6 +302,7 @@ final class LyricsAmbientView extends FrameLayout {
                     stage.setTranslationX(0f);
                     stage.setTranslationY(0f);
                     releaseBitmaps();
+                    if (onHidden != null) onHidden.run();
                 }
             }).start();
         } else {
@@ -301,6 +311,7 @@ final class LyricsAmbientView extends FrameLayout {
             stage.setTranslationX(0f);
             stage.setTranslationY(0f);
             releaseBitmaps();
+            if (onHidden != null) onHidden.run();
         }
     }
 
@@ -308,16 +319,29 @@ final class LyricsAmbientView extends FrameLayout {
         if (open) return;
         fetchGen++;
         artGen++;
+        U.MAIN.removeCallbacks(syncTick);
+        U.MAIN.removeCallbacks(burnInTick);
+        stopVinyl();
+        animate().cancel();
+        stage.animate().cancel();
+        coverFrame.animate().cancel();
+        snapshot = null;
         loadedTrackKey = "";
         loadedArtKey = "";
         lyrics = null;
         activeLineIdx = -2;
         lineViews.clear();
         lyricsCol.removeAllViews();
+        plainBody.setText("");
+        plainBody.setVisibility(View.GONE);
+        plainBadge.setVisibility(View.GONE);
+        tintScrim.setBackground(null);
         bgIv.setImageDrawable(null);
         coverIv.setImageDrawable(null);
         coverFallbackGlyph.setVisibility(View.VISIBLE);
+        Bitmap old = blurredBg;
         blurredBg = null;
+        if (old != null && !old.isRecycled()) old.recycle();
     }
 
     void updateSnapshot(MediaBridgeService.Snapshot snap) {
@@ -443,11 +467,18 @@ final class LyricsAmbientView extends FrameLayout {
             final Integer extracted = ArtColor.extract(bm);
             final Bitmap blurred = makeBlurredBackdrop(bm);
             U.MAIN.post(() -> {
-                if (!open || gen != artGen) return;
+                if (!open || gen != artGen) {
+                    if (blurred != null && !blurred.isRecycled()) blurred.recycle();
+                    return;
+                }
+                Bitmap prev = blurredBg;
                 blurredBg = blurred;
                 if (blurred != null) {
                     bgIv.setImageBitmap(blurred);
+                } else {
+                    bgIv.setImageDrawable(null);
                 }
+                if (prev != null && prev != blurred && !prev.isRecycled()) prev.recycle();
                 int acc = extracted != null ? ArtColor.asAccent(extracted) : 0xFF8AB4F8;
                 int glow = extracted != null ? ArtColor.asGlow(extracted) : 0xFF141B2D;
                 applyAccent(acc, glow);

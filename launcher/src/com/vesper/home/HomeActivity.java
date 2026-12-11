@@ -136,11 +136,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private LinearLayout xpMoodBlock, xpMoodRow, xpMoodPosterRow, xpCollectionsBox;
     private LinearLayout musicBlock, musicRecentBlock, musicRecentRow, musicPlaylistsBlock, musicPlaylistsRow, musicEmptyRow;
     private TextView musicStatus, musicStatusRecent, musicStatusPlaylists;
-    private ImageView musicLogoRecent, musicLogoPlaylists;
+    private ImageView musicLogoEmpty, musicLogoRecent, musicLogoPlaylists;
     private Bitmap spotifyLogoBm;
     private SpotifyClient.ShelfData spotifyShelf;
     private boolean spotifyLoading;
     private int spotifyLoadToken;
+    private boolean shelvesArtCleared;
     private android.widget.ScrollView shelvesScroll;
     private final List<LinearLayout> xpCollectionRows = new ArrayList<>();
     private final List<XperienceClient.HomeRow> xpMoods = new ArrayList<>();
@@ -374,7 +375,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         U.MAIN.removeCallbacks(traktIdleTick);
         U.MAIN.postDelayed(traktIdleTick, TRAKT_IDLE_POLL_MS);
         MediaBridgeService.addListener(mediaListener);
-        MediaBridgeService.refreshNow();
+        MediaBridgeService.refreshNow(this);
+        if (shelvesArtCleared && (!cinemaDock || shelvesOpen)) {
+            restoreShelfArtIfNeeded();
+            ensureSpotifyMusicLoaded();
+        }
     }
 
     @Override protected void onResume() {
@@ -382,7 +387,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         HomeButtonService.noteHomeInFront(this, true);
         lastInput = System.currentTimeMillis();
         updateAtmospherePause();
-        MediaBridgeService.refreshNow();
+        MediaBridgeService.refreshNow(this);
         resetLyricsIdleTimer();
         if (hasStartedOnce) {
             if (TraktClient.isConnected(this)) {
@@ -430,18 +435,23 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         super.onStop();
         started = false;
         MediaBridgeService.removeListener(mediaListener);
-        if (lyricsAmbient != null) {
-            lyricsAmbient.hide(false);
-            lyricsAmbient.releaseBitmaps();
-        }
+        detachLyricsAmbient();
         if (wall != null) wall.pause();
         if (atmosphere != null) atmosphere.setPaused(true, false);
         stopLivePreview();
         focusVideo.release();
         // HomeButtonService keeps this process foreground-bound so onTrimMemory(UI_HIDDEN) rarely fires;
-        // drop off-screen memory caches here while keeping attached ImageViews + current HeroWall intact (zero flash).
+        // shed all off-screen shelf & Phase 2 bitmaps/caches here while keeping HeroWall + Cinema Dock intact (zero flash).
+        releaseMusicShelfBitmaps();
+        if (npArtIv != null) npArtIv.setImageDrawable(null);
+        npArtKey = "";
+        if (cinemaDock && shelvesBox != null) {
+            clearShelfArt(shelvesBox);
+            shelvesArtCleared = true;
+        }
         Img.clear();
         XperienceClient.clearMemCache();
+        SpotifyClient.clearMemCache();
         liveWallBitmap = null;
         if (detailsSheet != null && !detailsSheet.isOpen()) detailsSheet.releaseBitmaps();
         U.MAIN.removeCallbacks(idleTick);
@@ -464,11 +474,19 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             // Home is out of sight (4K playback in Nuvio/TizenTube): aggressively shed bitmaps, caches & MediaPlayer.
             focusVideo.release();
+            detachLyricsAmbient();
+            releaseMusicShelfBitmaps();
+            if (npArtIv != null) npArtIv.setImageDrawable(null);
+            npArtKey = "";
+            if (shelvesBox != null) {
+                clearShelfArt(shelvesBox);
+                shelvesArtCleared = true;
+            }
             Img.clear();
             XperienceClient.clearMemCache();
+            SpotifyClient.clearMemCache();
             liveWallBitmap = null;
             if (detailsSheet != null && !detailsSheet.isOpen()) detailsSheet.releaseBitmaps();
-            if (lyricsAmbient != null && !lyricsAmbient.isOpen()) lyricsAmbient.releaseBitmaps();
             if (wall != null) {
                 wall.releaseBitmaps();
                 wallCleared = true;
@@ -480,12 +498,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         super.onDestroy();
         MediaBridgeService.removeListener(mediaListener);
         U.MAIN.removeCallbacks(lyricsIdleTick);
-        if (lyricsAmbient != null) {
-            lyricsAmbient.hide(false);
-            lyricsAmbient.releaseBitmaps();
-        }
+        detachLyricsAmbient();
         focusVideo.release();
-        spotifyLogoBm = null;
+        releaseMusicShelfBitmaps();
         U.MAIN.removeCallbacks(wakePicker);
         if (screenOnReg) {
             screenOnReg = false;
@@ -915,14 +930,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (mediaSnap != null) updateNowPlayingPill(mediaSnap);
 
         buildAmbientOverlay();
-        lyricsAmbient = new LyricsAmbientView(this, () -> {
-            lastInput = System.currentTimeMillis();
-            updateAtmospherePause();
-            if (started && wall != null) Glass.start();
-            resetLyricsIdleTimer();
-            if (getCurrentFocus() == null) focusDefault();
-        });
-        root.addView(lyricsAmbient, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        detachLyricsAmbient();
+        releaseSpotifyLogo();
+        shelvesArtCleared = false;
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -1459,22 +1469,49 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     private void enterLyricsAmbient() {
         MediaBridgeService.Snapshot snap = mediaSnap != null ? mediaSnap : MediaBridgeService.current();
-        if (lyricsAmbient == null || snap == null || !snap.isActive()) return;
+        if (root == null || snap == null || !snap.isActive()) return;
         U.MAIN.removeCallbacks(lyricsIdleTick);
         stopLivePreview();
         focusVideo.stop();
         if (ambient) exitAmbient(false);
         Glass.stop();
+        if (lyricsAmbient == null) {
+            lyricsAmbient = new LyricsAmbientView(this, () -> {
+                lastInput = System.currentTimeMillis();
+                updateAtmospherePause();
+                if (started && wall != null) Glass.start();
+                resetLyricsIdleTimer();
+                if (getCurrentFocus() == null) focusDefault();
+            });
+            lyricsAmbient.setOnHidden(this::detachLyricsAmbient);
+            root.addView(lyricsAmbient, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+        }
         lyricsAmbient.show(snap);
         updateAtmospherePause();
     }
 
     private void exitLyricsAmbient(boolean animate) {
-        if (lyricsAmbient != null) lyricsAmbient.hide(animate);
+        if (lyricsAmbient != null) {
+            lyricsAmbient.hide(animate);
+            if (!animate) detachLyricsAmbient();
+        }
         lastInput = System.currentTimeMillis();
         updateAtmospherePause();
         if (started && wall != null) Glass.start();
         resetLyricsIdleTimer();
+    }
+
+    /** Detaches LyricsAmbientView and recycles its blurred backdrop & art so 0 overlay views/bitmaps stay retained. */
+    private void detachLyricsAmbient() {
+        LyricsAmbientView v = lyricsAmbient;
+        if (v == null) return;
+        lyricsAmbient = null;
+        v.setOnHidden(null);
+        v.hide(false);
+        v.releaseBitmaps();
+        if (v.getParent() instanceof ViewGroup) {
+            ((ViewGroup) v.getParent()).removeView(v);
+        }
     }
 
     private void handleProfileChange(boolean toastIfSwitched) {
@@ -1930,14 +1967,61 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
      * Loads {@code uri} into {@code iv}. A picture already in memory shows at once (no flicker when a shelf is
      * rebuilt); one that has to come from disk or the network fades in instead of popping in.
      */
+    private static final class ArtReq {
+        final String uri;
+        final int reqW;
+        ArtReq(String uri, int reqW) { this.uri = uri; this.reqW = reqW; }
+    }
+
     private void loadArt(final ImageView iv, String uri, int reqW) {
+        iv.setTag(new ArtReq(uri, reqW));
+        if (cinemaDock && !shelvesOpen) {
+            shelvesArtCleared = true;
+            return;
+        }
+        bindArt(iv, uri, reqW);
+    }
+
+    private void bindArt(final ImageView iv, final String uri, final int reqW) {
         final boolean[] later = {false};
         Img.load(this, uri, reqW, b -> {
             if (b == null) return;
+            Object t = iv.getTag();
+            if (!(t instanceof ArtReq) || !uri.equals(((ArtReq) t).uri)) return;
+            if (cinemaDock && !shelvesOpen) return;
             iv.setImageBitmap(b);
             if (later[0]) fadeIn(iv);
         });
         later[0] = true;
+    }
+
+    private static void clearShelfArt(View v) {
+        if (v instanceof ImageView) {
+            if (v.getTag() instanceof ArtReq) ((ImageView) v).setImageDrawable(null);
+        } else if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) clearShelfArt(vg.getChildAt(i));
+        }
+    }
+
+    private void restoreShelfArt(View v) {
+        if (v instanceof ImageView) {
+            ImageView iv = (ImageView) v;
+            Object t = iv.getTag();
+            if (t instanceof ArtReq && iv.getDrawable() == null) {
+                ArtReq req = (ArtReq) t;
+                bindArt(iv, req.uri, req.reqW);
+            }
+        } else if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) restoreShelfArt(vg.getChildAt(i));
+        }
+    }
+
+    private void restoreShelfArtIfNeeded() {
+        if (!shelvesArtCleared || shelvesBox == null) return;
+        shelvesArtCleared = false;
+        restoreShelfArt(shelvesBox);
     }
 
     private static void fadeIn(View v) {
@@ -2028,17 +2112,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         musicBlock.setClipChildren(false);
         musicBlock.setClipToPadding(false);
 
-        if (spotifyLogoBm == null) {
-            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
-            opts.inSampleSize = 8; // 3432x940 -> 429x118 (~200 KB instead of 12.9 MB)
-            spotifyLogoBm = android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.spotify_logo_white, opts);
-        }
-
         // Empty/loading fallback header (shown only while both rows are empty)
         musicEmptyRow = U.row(this);
         musicEmptyRow.setGravity(Gravity.CENTER_VERTICAL);
         musicEmptyRow.setPadding(V.dp(EDGE), V.dp(12), V.dp(EDGE), V.dp(12));
-        musicEmptyRow.addView(makeSpotifyLogoView(), new LinearLayout.LayoutParams(V.dp(82), V.dp(22)));
+        musicLogoEmpty = makeSpotifyLogoView();
+        musicEmptyRow.addView(musicLogoEmpty, new LinearLayout.LayoutParams(V.dp(82), V.dp(22)));
         musicStatus = V.text(this, "", EXTRA_SP, 500, U.alpha(V.TEXT, 0.72f));
         musicStatus.setSingleLine(true);
         musicStatus.setEllipsize(TextUtils.TruncateAt.END);
@@ -2079,8 +2158,51 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         logo.setScaleType(ImageView.ScaleType.FIT_END);
         logo.setAdjustViewBounds(true);
         logo.setContentDescription("Spotify");
-        if (spotifyLogoBm != null) logo.setImageBitmap(spotifyLogoBm);
         return logo;
+    }
+
+    /** Decodes the official bundled Spotify white logo on demand (~89 KB at inSampleSize=12). */
+    private void ensureSpotifyLogoBound() {
+        if (spotifyLogoBm == null || spotifyLogoBm.isRecycled()) {
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = 12; // 3432x940 -> 286x78 (~89 KB, >1.7x oversampled for 82x22dp TV display)
+            spotifyLogoBm = android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.spotify_logo_white, opts);
+        }
+        if (spotifyLogoBm != null) {
+            if (musicLogoEmpty != null) musicLogoEmpty.setImageBitmap(spotifyLogoBm);
+            if (musicLogoRecent != null) musicLogoRecent.setImageBitmap(spotifyLogoBm);
+            if (musicLogoPlaylists != null) musicLogoPlaylists.setImageBitmap(spotifyLogoBm);
+        }
+    }
+
+    private void releaseSpotifyLogo() {
+        if (musicLogoEmpty != null) musicLogoEmpty.setImageDrawable(null);
+        if (musicLogoRecent != null) musicLogoRecent.setImageDrawable(null);
+        if (musicLogoPlaylists != null) musicLogoPlaylists.setImageDrawable(null);
+        Bitmap old = spotifyLogoBm;
+        spotifyLogoBm = null;
+        if (old != null && !old.isRecycled()) old.recycle();
+    }
+
+    /** Releases Music shelf views, tile bitmaps, official logo bitmap, and in-memory shelf data (disk cache stays). */
+    private void releaseMusicShelfBitmaps() {
+        spotifyLoadToken++;
+        spotifyLoading = false;
+        spotifyShelf = null;
+        if (musicRecentRow != null) {
+            clearShelfArt(musicRecentRow);
+            musicRecentRow.removeAllViews();
+        }
+        if (musicPlaylistsRow != null) {
+            clearShelfArt(musicPlaylistsRow);
+            musicPlaylistsRow.removeAllViews();
+        }
+        if (musicRecentBlock != null) musicRecentBlock.setVisibility(View.GONE);
+        if (musicPlaylistsBlock != null) musicPlaylistsBlock.setVisibility(View.GONE);
+        if (musicEmptyRow != null) musicEmptyRow.setVisibility(View.GONE);
+        if (musicBlock != null) musicBlock.setVisibility(View.GONE);
+        releaseSpotifyLogo();
+        SpotifyClient.clearMemCache();
     }
 
     private TextView addMusicHeader(LinearLayout parent, String title, String defaultExtra, ImageView logoView) {
@@ -2326,6 +2448,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 shelvesContainer.setAlpha(1f);
                 shelvesContainer.setTranslationY(0f);
             }
+            restoreShelfArtIfNeeded();
             final View target = firstShelfItem();
             if (target != null) target.post(target::requestFocus);
             ensureSpotifyMusicLoaded();
@@ -4066,14 +4189,19 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private void fillMusicShelf() {
         if (musicBlock == null || musicRecentRow == null || musicPlaylistsRow == null) return;
         if (!SpotifyClient.isConnected(this)) {
-            musicRecentRow.removeAllViews();
-            musicPlaylistsRow.removeAllViews();
-            musicRecentBlock.setVisibility(View.GONE);
-            musicPlaylistsBlock.setVisibility(View.GONE);
-            musicBlock.setVisibility(View.GONE);
+            releaseMusicShelfBitmaps();
             refreshDockCaption();
             return;
         }
+        // Keep Music tile views & artwork unallocated while shelves are closed on the Cinema Dock.
+        if (cinemaDock && !shelvesOpen) {
+            if (musicRecentRow.getChildCount() > 0 || musicPlaylistsRow.getChildCount() > 0 || spotifyLogoBm != null) {
+                releaseMusicShelfBitmaps();
+            }
+            refreshDockCaption();
+            return;
+        }
+        ensureSpotifyLogoBound();
         if (spotifyShelf == null) {
             spotifyShelf = SpotifyClient.loadCachedShelf(this);
         }

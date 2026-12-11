@@ -35,7 +35,7 @@ public class MediaBridgeService extends NotificationListenerService {
     static final String SPOTIFY_PKG = "com.spotify.tv.android";
     static final String ADB_GRANT_CMD =
             "adb shell cmd notification allow_listener com.vesper.home/.MediaBridgeService";
-    private static final int MAX_ART_PX = 480;
+    private static final int MAX_ART_PX = 320;
 
     /** Extensible package allowlist for active MediaSession tracking. */
     private static final Set<String> ALLOWED_PACKAGES = buildAllowlist();
@@ -410,10 +410,17 @@ public class MediaBridgeService extends NotificationListenerService {
         if (l != null) LISTENERS.remove(l);
     }
 
-    /** Re-queries active media sessions when Home resumes, if the listener service is bound. */
-    static void refreshNow() {
+    /** Re-queries active media sessions when Home resumes, or requests rebind if Android unbound after force-stop. */
+    static void refreshNow(Context c) {
         final MediaBridgeService svc = instance;
-        if (svc == null || svc.sessionManager == null || svc.listenerComponent == null) return;
+        if (svc == null || svc.sessionManager == null || svc.listenerComponent == null) {
+            if (c != null && isNotificationAccessGranted(c)) {
+                try {
+                    requestRebind(new ComponentName(c.getApplicationContext(), MediaBridgeService.class));
+                } catch (Throwable ignored) {}
+            }
+            return;
+        }
         U.MAIN.post(() -> {
             try {
                 if (svc.sessionManager != null && svc.listenerComponent != null) {
@@ -422,6 +429,8 @@ public class MediaBridgeService extends NotificationListenerService {
             } catch (Throwable ignored) {}
         });
     }
+
+    static void refreshNow() { refreshNow(null); }
 
     static boolean togglePlayPause() {
         MediaBridgeService svc = instance;

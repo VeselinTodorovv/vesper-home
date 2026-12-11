@@ -451,6 +451,11 @@ final class SpotifyClient {
     static boolean isQuotaLimited() { return Logic.isQuotaBlocked(quotaBlockedUntilMs, System.currentTimeMillis()); }
     static String lastErrorMessage() { return lastErrorMessage; }
 
+    /** Clears transient in-memory state on background/trim; disk cache and quota backoff stay intact. */
+    static void clearMemCache() {
+        if (!isQuotaLimited()) lastErrorMessage = "";
+    }
+
     static String clientId(Context c) {
         return U.prefs(c).getString(U.P_SPOTIFY_CLIENT_ID, "").trim();
     }
