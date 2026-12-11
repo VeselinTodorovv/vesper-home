@@ -229,8 +229,7 @@ final class LyricsAmbientView extends FrameLayout {
 
         lyricsScroll = new ScrollView(c);
         lyricsScroll.setVerticalScrollBarEnabled(false);
-        lyricsScroll.setVerticalFadingEdgeEnabled(true);
-        lyricsScroll.setFadingEdgeLength(V.dp(64));
+        lyricsScroll.setVerticalFadingEdgeEnabled(false);
         lyricsScroll.setFocusable(false);
         lyricsScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
@@ -587,8 +586,20 @@ final class LyricsAmbientView extends FrameLayout {
         for (int i = 0; i < lineViews.size(); i++) {
             TextView tv = lineViews.get(i);
             boolean active = i == idx;
-            boolean passed = idx >= 0 && i < idx;
-            tv.setTextColor(active ? V.TEXT : U.alpha(V.TEXT, passed ? 0.22f : 0.40f));
+            float a;
+            if (active) {
+                a = 1.0f;
+            } else if (idx < 0) {
+                a = i <= 2 ? 0.44f : 0.22f;
+            } else {
+                int dist = Math.abs(i - idx);
+                boolean passed = i < idx;
+                if (dist == 1) a = passed ? 0.34f : 0.50f;
+                else if (dist == 2) a = passed ? 0.22f : 0.34f;
+                else if (dist == 3) a = 0.20f;
+                else a = 0.12f;
+            }
+            tv.setTextColor(active ? V.TEXT : U.alpha(V.TEXT, a));
             tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, V.dpf(active ? 20.5f : 16.5f));
             tv.setTypeface(V.font(getContext(), active ? 700 : 500));
         }
