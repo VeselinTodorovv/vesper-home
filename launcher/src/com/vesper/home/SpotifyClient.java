@@ -27,8 +27,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -341,6 +344,90 @@ final class SpotifyClient {
             return fallbackTv;
         }
 
+        /**
+         * Picks the smallest artwork URL whose width is >= 200px (typically Spotify's 300x300 variant)
+         * so tiles stay sharp without downloading/decoding 640x640 images. Falls back cleanly when
+         * widths are omitted (e.g. user-uploaded playlist covers).
+         */
+        static String pickModestImageUrl(String[] urls, int[] widths) {
+            if (urls == null || urls.length == 0) return "";
+            String bestGe200 = "";
+            int bestGe200W = Integer.MAX_VALUE;
+            String bestAny = "";
+            int bestAnyW = -1;
+            for (int i = 0; i < urls.length; i++) {
+                String u = urls[i] == null ? "" : urls[i].trim();
+                if (u.isEmpty()) continue;
+                int w = (widths != null && i < widths.length) ? widths[i] : 0;
+                if (w >= 200 && w < bestGe200W) {
+                    bestGe200W = w;
+                    bestGe200 = u;
+                }
+                if (bestAny.isEmpty() || w > bestAnyW) {
+                    bestAny = u;
+                    bestAnyW = w;
+                }
+            }
+            return !bestGe200.isEmpty() ? bestGe200 : bestAny;
+        }
+
+        /** Deduplicates Recently Played tracks by trackUri (preserving most-recent order) and caps size. */
+        static List<MusicTile> dedupeRecentTiles(List<MusicTile> raw, int maxItems) {
+            if (raw == null || raw.isEmpty() || maxItems <= 0) return Collections.emptyList();
+            List<MusicTile> out = new ArrayList<>();
+            Set<String> seen = new LinkedHashSet<>();
+            for (MusicTile t : raw) {
+                if (t == null || t.title.isEmpty()) continue;
+                String key = !t.trackUri.isEmpty() ? t.trackUri : (t.title + "|" + t.subtitle);
+                if (seen.add(key)) {
+                    out.add(t);
+                    if (out.size() >= maxItems) break;
+                }
+            }
+            return out;
+        }
+
+        static String formatTrackCount(int total, String fallback) {
+            if (total == 1) return "1 track";
+            if (total > 1) return total + " tracks";
+            return fallback == null ? "" : fallback.trim();
+        }
+
+        static boolean isCacheStale(long lastModifiedMs, long nowMs, long ttlMs) {
+            if (lastModifiedMs <= 0L) return true;
+            return (nowMs - lastModifiedMs) >= ttlMs;
+        }
+
+        /**
+         * Builds the JSON body for PUT /v1/me/player/play without android.jar org.json dependencies.
+         * Recent tracks use {"uris":[trackUri]}; playlists & Liked Songs use {"context_uri":contextUri}.
+         */
+        static String buildPlayBody(MusicTile tile) {
+            if (tile == null) return "";
+            if ("recent".equals(tile.kind) && !tile.trackUri.isEmpty()) {
+                return "{\"uris\":[\"" + jsonEscape(tile.trackUri) + "\"]}";
+            }
+            if (!tile.contextUri.isEmpty()) {
+                return "{\"context_uri\":\"" + jsonEscape(tile.contextUri) + "\"}";
+            }
+            if (!tile.trackUri.isEmpty()) {
+                return "{\"uris\":[\"" + jsonEscape(tile.trackUri) + "\"]}";
+            }
+            return "";
+        }
+
+        static String jsonEscape(String s) {
+            if (s == null) return "";
+            StringBuilder sb = new StringBuilder(s.length());
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '\\') sb.append("\\\\");
+                else if (c == '"') sb.append("\\\"");
+                else if (c >= 0x20) sb.append(c);
+            }
+            return sb.toString();
+        }
+
         private static String enc(String s) throws Exception {
             return URLEncoder.encode(s == null ? "" : s, "UTF-8");
         }
@@ -349,6 +436,7 @@ final class SpotifyClient {
     // ------------------------------------------------------------------ Runtime State (Memory-Only)
 
     private static final Object REFRESH_LOCK = new Object();
+    private static final AtomicInteger PLAY_SEQ = new AtomicInteger();
     /** Memory-only debug offline toggle (always false on process start, never persisted). */
     private static volatile boolean debugOffline;
     /** Shared quota-exceeded backoff deadline (ms epoch); while active, no API calls are attempted. */
@@ -616,6 +704,330 @@ final class SpotifyClient {
             Log.w(TAG, "Spotify 403 on " + method + " " + path + ": " + lastErrorMessage);
         }
         return r;
+    }
+
+    // ------------------------------------------------------------------ Music Shelf Fetch, Cache & Connect Playback
+
+    interface PlayCallback {
+        void onStatus(String msg);
+        void onDone(boolean ok, String message);
+    }
+
+    private static final int MAX_RECENT_TILES = 15;
+    private static final int MAX_PLAYLIST_TILES = 20;
+
+    private static File recentCacheFile(Context c) { return cacheFile(c, "recent_" + profileKey(c) + ".json"); }
+    private static File playlistsCacheFile(Context c) { return cacheFile(c, "playlists_" + profileKey(c) + ".json"); }
+    private static File likedCacheFile(Context c) { return cacheFile(c, "liked_" + profileKey(c) + ".json"); }
+
+    /** True only if at least one shelf category cache is missing or expired (and we are allowed to call the API). */
+    static boolean needsShelfRefresh(Context c) {
+        if (!isConnected(c) || debugOffline || isQuotaLimited()) return false;
+        if (userId(c).isEmpty()) return true;
+        long now = System.currentTimeMillis();
+        File rf = recentCacheFile(c);
+        File pf = playlistsCacheFile(c);
+        File lf = likedCacheFile(c);
+        return (!rf.exists() || Logic.isCacheStale(rf.lastModified(), now, RECENT_TTL_MS))
+                || (!pf.exists() || Logic.isCacheStale(pf.lastModified(), now, PLAYLISTS_TTL_MS))
+                || (!lf.exists() || Logic.isCacheStale(lf.lastModified(), now, LIKED_TTL_MS));
+    }
+
+    /** Instant disk-cache-only read (zero network calls) so the Music shelf paints immediately. */
+    static ShelfData loadCachedShelf(Context c) {
+        if (!isConnected(c)) {
+            return new ShelfData(Collections.emptyList(), Collections.emptyList(), null, false, "");
+        }
+        String recentJson = readFile(recentCacheFile(c));
+        String plJson = readFile(playlistsCacheFile(c));
+        String likedJson = readFile(likedCacheFile(c));
+        String err = "";
+        boolean quota = isQuotaLimited();
+        if (quota) err = "Spotify limit reached, try later";
+        else if (debugOffline) err = (!TextUtils.isEmpty(recentJson) || !TextUtils.isEmpty(plJson))
+                ? "Offline \u2014 showing cached music" : "Spotify offline";
+        return assembleShelf(c, recentJson, plJson, likedJson, quota, err);
+    }
+
+    /**
+     * Fetches ONLY stale categories (TTLs: Recently Played 5m, Playlists 30m, Liked Songs 30m).
+     * Never called unless the Music shelf is visible. Respects 429 QUOTA_EXCEEDED without retrying.
+     */
+    static ShelfData fetchShelf(Context c) {
+        if (!isConnected(c)) {
+            return new ShelfData(Collections.emptyList(), Collections.emptyList(), null, false, "");
+        }
+        if (debugOffline) return loadCachedShelf(c);
+        if (isQuotaLimited()) {
+            return assembleShelf(c, readFile(recentCacheFile(c)), readFile(playlistsCacheFile(c)),
+                    readFile(likedCacheFile(c)), true, "Spotify limit reached, try later");
+        }
+        if (userId(c).isEmpty()) fetchProfileInfo(c);
+
+        File rf = recentCacheFile(c);
+        File pf = playlistsCacheFile(c);
+        File lf = likedCacheFile(c);
+
+        String recentJson = readFresh(rf, RECENT_TTL_MS);
+        String plJson = readFresh(pf, PLAYLISTS_TTL_MS);
+        String likedJson = readFresh(lf, LIKED_TTL_MS);
+
+        String err = "";
+        boolean quotaHit = false;
+        boolean networkFailed = false;
+
+        if (recentJson == null && !isQuotaLimited()) {
+            HttpResult r = apiCall(c, "GET", "/me/player/recently-played?limit=25", null, false);
+            if (r.code == 200 && !TextUtils.isEmpty(r.body)) {
+                recentJson = r.body;
+                writeCache(c, rf, r.body);
+            } else {
+                recentJson = readFile(rf);
+                if (r.code == 429 && isQuotaLimited()) { quotaHit = true; err = "Spotify limit reached, try later"; }
+                else if (r.code == 403) err = Logic.describe403(false);
+                else if (r.code == 0) networkFailed = true;
+            }
+        }
+        if (plJson == null && !quotaHit && !isQuotaLimited() && err.isEmpty()) {
+            HttpResult r = apiCall(c, "GET", "/me/playlists?limit=20", null, false);
+            if (r.code == 200 && !TextUtils.isEmpty(r.body)) {
+                plJson = r.body;
+                writeCache(c, pf, r.body);
+            } else {
+                plJson = readFile(pf);
+                if (r.code == 429 && isQuotaLimited()) { quotaHit = true; err = "Spotify limit reached, try later"; }
+                else if (r.code == 403) err = Logic.describe403(false);
+                else if (r.code == 0) networkFailed = true;
+            }
+        }
+        if (likedJson == null && !quotaHit && !isQuotaLimited() && err.isEmpty()) {
+            HttpResult r = apiCall(c, "GET", "/me/tracks?limit=1", null, false);
+            if (r.code == 200 && !TextUtils.isEmpty(r.body)) {
+                likedJson = r.body;
+                writeCache(c, lf, r.body);
+            } else {
+                likedJson = readFile(lf);
+                if (r.code == 429 && isQuotaLimited()) { quotaHit = true; err = "Spotify limit reached, try later"; }
+                else if (r.code == 403) err = Logic.describe403(false);
+                else if (r.code == 0) networkFailed = true;
+            }
+        }
+        if (recentJson == null) recentJson = readFile(rf);
+        if (plJson == null) plJson = readFile(pf);
+        if (likedJson == null) likedJson = readFile(lf);
+
+        if (err.isEmpty() && networkFailed) {
+            boolean hasAny = !TextUtils.isEmpty(recentJson) || !TextUtils.isEmpty(plJson);
+            err = hasAny ? "Offline \u2014 showing cached music" : "Couldn't reach Spotify";
+        }
+        return assembleShelf(c, recentJson, plJson, likedJson, quotaHit || isQuotaLimited(), err);
+    }
+
+    private static ShelfData assembleShelf(Context c, String recentJson, String plJson, String likedJson,
+                                           boolean quotaLimited, String err) {
+        List<MusicTile> recent = parseRecentlyPlayed(recentJson, MAX_RECENT_TILES);
+        List<MusicTile> playlists = parsePlaylists(plJson, MAX_PLAYLIST_TILES);
+        String uid = userId(c);
+        MusicTile liked = null;
+        if (!uid.isEmpty()) {
+            int total = parseLikedTotal(likedJson);
+            String sub = total > 0 ? Logic.formatTrackCount(total, "Saved songs") : "Your saved tracks";
+            liked = new MusicTile("Liked Songs", sub, "", "spotify:user:" + uid + ":collection", "", "liked");
+        }
+        return new ShelfData(recent, playlists, liked, quotaLimited, err);
+    }
+
+    static List<MusicTile> parseRecentlyPlayed(String body, int maxItems) {
+        if (TextUtils.isEmpty(body)) return Collections.emptyList();
+        List<MusicTile> raw = new ArrayList<>();
+        try {
+            JSONArray items = new JSONObject(body).optJSONArray("items");
+            if (items == null) return Collections.emptyList();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject entry = items.optJSONObject(i);
+                if (entry == null) continue;
+                JSONObject track = entry.optJSONObject("track");
+                if (track == null) continue;
+                String title = track.optString("name", "").trim();
+                String trackUri = track.optString("uri", "").trim();
+                if (title.isEmpty() || trackUri.isEmpty()) continue;
+                String artists = joinArtists(track.optJSONArray("artists"));
+                JSONObject album = track.optJSONObject("album");
+                String artUrl = album != null ? pickImage(album.optJSONArray("images")) : "";
+                String ctxUri = album != null ? album.optString("uri", "").trim() : "";
+                raw.add(new MusicTile(title, artists, artUrl, ctxUri, trackUri, "recent"));
+            }
+        } catch (Throwable ignored) {}
+        return Logic.dedupeRecentTiles(raw, maxItems);
+    }
+
+    static List<MusicTile> parsePlaylists(String body, int maxItems) {
+        if (TextUtils.isEmpty(body)) return Collections.emptyList();
+        List<MusicTile> out = new ArrayList<>();
+        try {
+            JSONArray items = new JSONObject(body).optJSONArray("items");
+            if (items == null) return Collections.emptyList();
+            for (int i = 0; i < items.length() && out.size() < maxItems; i++) {
+                JSONObject pl = items.optJSONObject(i);
+                if (pl == null) continue;
+                String name = pl.optString("name", "").trim();
+                String uri = pl.optString("uri", "").trim();
+                if (name.isEmpty() || uri.isEmpty()) continue;
+                String artUrl = pickImage(pl.optJSONArray("images"));
+                // Personal-tier OpenAPI schema prefers `items.total` (`tracks` is deprecated fallback)
+                JSONObject ref = pl.optJSONObject("items");
+                if (ref == null) ref = pl.optJSONObject("tracks");
+                int total = ref != null ? ref.optInt("total", -1) : -1;
+                JSONObject owner = pl.optJSONObject("owner");
+                String ownerName = owner != null ? owner.optString("display_name", "").trim() : "";
+                String sub = Logic.formatTrackCount(total, ownerName.isEmpty() ? "Playlist" : ownerName);
+                out.add(new MusicTile(name, sub, artUrl, uri, "", "playlist"));
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    static int parseLikedTotal(String body) {
+        if (TextUtils.isEmpty(body)) return -1;
+        try {
+            return new JSONObject(body).optInt("total", -1);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static String joinArtists(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject a = arr.optJSONObject(i);
+            String n = a != null ? a.optString("name", "").trim() : "";
+            if (n.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(n);
+        }
+        return sb.toString();
+    }
+
+    private static String pickImage(JSONArray images) {
+        if (images == null || images.length() == 0) return "";
+        String[] urls = new String[images.length()];
+        int[] widths = new int[images.length()];
+        for (int i = 0; i < images.length(); i++) {
+            JSONObject im = images.optJSONObject(i);
+            if (im == null) continue;
+            urls[i] = im.optString("url", "");
+            widths[i] = im.optInt("width", 0);
+        }
+        return Logic.pickModestImageUrl(urls, widths);
+    }
+
+    /**
+     * Hybrid Smart Connect playback on this TV (chosen from Step 3 Connect spike):
+     *   1. Warm path (Spotify TV already in /me/player/devices): silent PUT /me/player/play (~350ms, stays in Vesper).
+     *   2. Cold path (Spotify TV closed): launch Spotify TV, poll /me/player/devices until TV registers (~3.7s),
+     *      send PUT /me/player/play, then return Vesper to front (~4.8s total).
+     *   3. Fallback if TV never registers: ACTION_VIEW on the Spotify URI.
+     */
+    static void playOnTv(Context c, final MusicTile tile, final PlayCallback cb) {
+        final Context app = c.getApplicationContext();
+        final String body = Logic.buildPlayBody(tile);
+        if (body.isEmpty()) {
+            if (cb != null) U.MAIN.post(() -> cb.onDone(false, "Nothing to play"));
+            return;
+        }
+        if (debugOffline) {
+            if (cb != null) U.MAIN.post(() -> cb.onDone(false, "Spotify is offline"));
+            return;
+        }
+        if (isQuotaLimited()) {
+            if (cb != null) U.MAIN.post(() -> cb.onDone(false, "Spotify limit reached, try later"));
+            return;
+        }
+        final int seq = PLAY_SEQ.incrementAndGet();
+        U.IO.execute(() -> {
+            HttpResult devRes = apiCall(app, "GET", "/me/player/devices", null, false);
+            if (seq != PLAY_SEQ.get()) return;
+            if (devRes.code == 429 && isQuotaLimited()) {
+                postDone(cb, false, "Spotify limit reached, try later");
+                return;
+            }
+            if (devRes.code == 403) {
+                postDone(cb, false, Logic.describe403(true));
+                return;
+            }
+            if (devRes.code == 0) {
+                postDone(cb, false, "Couldn't reach Spotify");
+                return;
+            }
+
+            Device tv = Logic.pickTvDevice(parseDevices(devRes.body));
+            boolean wokeCold = false;
+            if (tv == null) {
+                wokeCold = true;
+                postStatus(cb, "Waking Spotify on TV\u2026");
+                launchSpotifyApp(app);
+                for (int i = 0; i < 13 && tv == null; i++) {
+                    try { Thread.sleep(900); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                    if (seq != PLAY_SEQ.get() || debugOffline || isQuotaLimited()) return;
+                    HttpResult pr = apiCall(app, "GET", "/me/player/devices", null, false);
+                    if (pr.code == 429 && isQuotaLimited()) {
+                        bringVesperToFront(app);
+                        postDone(cb, false, "Spotify limit reached, try later");
+                        return;
+                    }
+                    tv = Logic.pickTvDevice(parseDevices(pr.body));
+                }
+            }
+
+            if (tv != null) {
+                HttpResult playRes = apiCall(app, "PUT", "/me/player/play?device_id=" + urlEncSafe(tv.id), body, true);
+                if (seq != PLAY_SEQ.get()) return;
+                if (playRes.code >= 200 && playRes.code < 300) {
+                    if (wokeCold) {
+                        try { Thread.sleep(550); } catch (InterruptedException ignored) {}
+                        bringVesperToFront(app);
+                    }
+                    Log.i(TAG, "Started Spotify playback on TV (coldWake=" + wokeCold + ", kind=" + tile.kind + ")");
+                    postDone(cb, true, "");
+                    return;
+                }
+                if (wokeCold) bringVesperToFront(app);
+                if (playRes.code == 429 && isQuotaLimited()) {
+                    postDone(cb, false, "Spotify limit reached, try later");
+                } else if (playRes.code == 403) {
+                    postDone(cb, false, Logic.describe403(true));
+                } else {
+                    String err = extractSafeError(playRes.body);
+                    postDone(cb, false, err.isEmpty() ? ("Spotify playback failed (HTTP " + playRes.code + ")") : err);
+                }
+                return;
+            }
+
+            // Fallback: open directly in Spotify TV if the URI is navigable
+            String uri = !"liked".equals(tile.kind)
+                    ? (!tile.contextUri.isEmpty() ? tile.contextUri : tile.trackUri) : "";
+            if (!uri.isEmpty()) {
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
+                    i.setPackage(MediaBridgeService.SPOTIFY_PKG);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    app.startActivity(i);
+                    postDone(cb, false, "Opened in Spotify \u2014 press Play");
+                    return;
+                } catch (Throwable ignored) {}
+            }
+            if (wokeCold) bringVesperToFront(app);
+            postDone(cb, false, "Spotify TV wasn't found as a Connect device");
+        });
+    }
+
+    private static void postStatus(PlayCallback cb, String msg) {
+        if (cb != null) U.MAIN.post(() -> cb.onStatus(msg));
+    }
+
+    private static void postDone(PlayCallback cb, boolean ok, String msg) {
+        if (cb != null) U.MAIN.post(() -> cb.onDone(ok, msg));
     }
 
     // ------------------------------------------------------------------ Endpoint Probe & Connect Spike (Steps 2 & 3)

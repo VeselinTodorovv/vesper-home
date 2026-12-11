@@ -501,6 +501,46 @@ public final class RefreshRegression {
                 && Backup.Policy.isSecretKey(U.P_SPOTIFY_ACCESS) && Backup.Policy.isSecretKey(U.P_SPOTIFY_REFRESH),
                 "Spotify tokens excluded from backups as SECRET_KEYS");
         truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_REV, true), "Spotify rev is transient");
+
+        // Music shelf artwork sizing, recent track deduplication, TTL cache staleness & play payload builders
+        equal("https://i.scdn.co/300",
+                SpotifyClient.Logic.pickModestImageUrl(
+                        new String[] {"https://i.scdn.co/640", "https://i.scdn.co/300", "https://i.scdn.co/64"},
+                        new int[] {640, 300, 64}),
+                "pickModestImageUrl chooses 300px variant over 640px and 64px");
+        equal("https://i.scdn.co/custom",
+                SpotifyClient.Logic.pickModestImageUrl(new String[] {"https://i.scdn.co/custom"}, new int[] {0}),
+                "pickModestImageUrl handles null/0 width custom playlist covers");
+
+        List<SpotifyClient.MusicTile> rawRecent = Arrays.asList(
+                new SpotifyClient.MusicTile("Track A", "Artist 1", "", "", "spotify:track:1", "recent"),
+                new SpotifyClient.MusicTile("Track A", "Artist 1", "", "", "spotify:track:1", "recent"),
+                new SpotifyClient.MusicTile("Track B", "Artist 2", "", "", "spotify:track:2", "recent"),
+                new SpotifyClient.MusicTile("Track C", "Artist 3", "", "", "spotify:track:3", "recent"));
+        List<SpotifyClient.MusicTile> dedupedRecent = SpotifyClient.Logic.dedupeRecentTiles(rawRecent, 2);
+        equal(2, dedupedRecent.size(), "dedupeRecentTiles dedupes by trackUri and enforces cap");
+        equal("spotify:track:1", dedupedRecent.get(0).trackUri, "dedupeRecentTiles preserves first occurrence");
+        equal("spotify:track:2", dedupedRecent.get(1).trackUri, "dedupeRecentTiles advances to next distinct track");
+
+        equal("{\"uris\":[\"spotify:track:abc\"]}",
+                SpotifyClient.Logic.buildPlayBody(new SpotifyClient.MusicTile("Song", "Art", "", "spotify:album:1", "spotify:track:abc", "recent")),
+                "recent tile plays specific track URI via uris array");
+        equal("{\"context_uri\":\"spotify:playlist:pl123\"}",
+                SpotifyClient.Logic.buildPlayBody(new SpotifyClient.MusicTile("Mix", "10 tracks", "", "spotify:playlist:pl123", "", "playlist")),
+                "playlist tile plays via context_uri");
+        equal("{\"context_uri\":\"spotify:user:u1:collection\"}",
+                SpotifyClient.Logic.buildPlayBody(new SpotifyClient.MusicTile("Liked Songs", "42 tracks", "", "spotify:user:u1:collection", "", "liked")),
+                "Liked Songs tile plays via spotify:user:<id>:collection context_uri");
+
+        equal("1 track", SpotifyClient.Logic.formatTrackCount(1, "Playlist"), "singular track count");
+        equal("42 tracks", SpotifyClient.Logic.formatTrackCount(42, "Playlist"), "plural track count");
+        equal("Veselin", SpotifyClient.Logic.formatTrackCount(-1, "Veselin"), "fallback subtitle when count unknown");
+        truth(!SpotifyClient.Logic.isCacheStale(10_000L, 10_000L + 299_000L, SpotifyClient.RECENT_TTL_MS),
+                "recent cache stays fresh within 5m TTL");
+        truth(SpotifyClient.Logic.isCacheStale(10_000L, 10_000L + 300_000L, SpotifyClient.RECENT_TTL_MS),
+                "recent cache expires at 5m TTL");
+        truth(SpotifyClient.Logic.isCacheStale(0L, 10_000L, SpotifyClient.PLAYLISTS_TTL_MS),
+                "missing cache file is stale");
     }
 
     /** v1.4.0: profiles model, migration, 24 avatars, and per-profile Continue watching ownership. */
