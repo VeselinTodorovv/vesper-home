@@ -420,6 +420,87 @@ public final class RefreshRegression {
         equal(LyricsClient.Logic.cacheKey("Avenged Sevenfold", "Nightmare", 375),
                 LyricsClient.Logic.cacheKey("  avenged   sevenfold ", "NIGHTMARE", 375),
                 "cacheKey normalizes case and whitespace");
+
+        // Phase 2b: Spotify PKCE S256, state validation, refresh token rotation, 429/403 & backup policy
+        // Official RFC 7636 Appendix B test vector
+        equal("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                SpotifyClient.Logic.deriveCodeChallengeS256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+                "PKCE S256 matches RFC 7636 Appendix B test vector");
+        String genVer = SpotifyClient.Logic.generateCodeVerifier(new java.security.SecureRandom());
+        truth(genVer.length() == 64 && genVer.matches("[A-Za-z0-9\\-._~]{64}"),
+                "PKCE verifier is 64 RFC 7636 unreserved chars");
+        truth(!SpotifyClient.Logic.deriveCodeChallengeS256(genVer).isEmpty(), "generated verifier derives non-empty S256 challenge");
+        equal("", SpotifyClient.Logic.deriveCodeChallengeS256("too-short"), "short PKCE verifier rejected");
+
+        truth(SpotifyClient.Logic.isPrivateLanIpv4("192.168.0.5"), "192.168/16 allowed as LAN");
+        truth(SpotifyClient.Logic.isPrivateLanIpv4("10.0.1.42"), "10/8 allowed as LAN");
+        truth(SpotifyClient.Logic.isPrivateLanIpv4("172.16.0.1") && SpotifyClient.Logic.isPrivateLanIpv4("172.31.255.254"),
+                "172.16/12 allowed as LAN");
+        truth(!SpotifyClient.Logic.isPrivateLanIpv4("172.32.0.1"), "172.32.x rejected");
+        truth(!SpotifyClient.Logic.isPrivateLanIpv4("127.0.0.1"), "loopback rejected for TV LAN state");
+        truth(!SpotifyClient.Logic.isPrivateLanIpv4("8.8.8.8"), "public IPv4 rejected");
+        truth(!SpotifyClient.Logic.isPrivateLanIpv4("evil.com"), "hostname rejected");
+
+        String stOk = SpotifyClient.Logic.buildState("192.168.0.5", 8765, "AbCdEfGh12345678");
+        equal("spotify.192.168.0.5:8765.AbCdEfGh12345678", stOk, "buildState formats spotify.<ip>:<port>.<nonce>");
+        equal(null, SpotifyClient.Logic.buildState("8.8.8.8", 8765, "AbCdEfGh12345678"), "buildState rejects public IP");
+        equal(null, SpotifyClient.Logic.buildState("192.168.0.5", 80, "AbCdEfGh12345678"), "buildState rejects privileged port");
+        truth(SpotifyClient.Logic.validateCallbackState(stOk, stOk, 1000L, 5000L, false), "valid unexpired unused state accepted");
+        truth(!SpotifyClient.Logic.validateCallbackState(stOk, stOk, 6000L, 5000L, false), "expired state rejected");
+        truth(!SpotifyClient.Logic.validateCallbackState(stOk, stOk, 1000L, 5000L, true), "reused single-use state rejected");
+        truth(!SpotifyClient.Logic.validateCallbackState("spotify.192.168.0.5:8765.DifferentNonce12", stOk, 1000L, 5000L, false),
+                "mismatched nonce rejected");
+
+        String authUrl = SpotifyClient.Logic.buildAuthorizeUrl("cid123", SpotifyClient.REDIRECT_URI, "chal_abc", stOk, SpotifyClient.SCOPES);
+        truth(authUrl.startsWith("https://accounts.spotify.com/authorize?")
+                && authUrl.contains("code_challenge_method=S256")
+                && authUrl.contains("code_challenge=chal_abc")
+                && authUrl.contains("veselintodorovv.github.io"),
+                "buildAuthorizeUrl builds PKCE S256 authorize URL with relay redirect_uri");
+
+        // Refresh token rotation persistence
+        equal("new_rot_tok", SpotifyClient.Logic.selectNextRefreshToken("new_rot_tok", "old_tok"),
+                "rotated refresh_token replaces stored token immediately");
+        equal("old_tok", SpotifyClient.Logic.selectNextRefreshToken("", "old_tok"),
+                "omitted refresh_token retains existing stored token");
+        equal("old_tok", SpotifyClient.Logic.selectNextRefreshToken(null, "old_tok"),
+                "null refresh_token retains existing stored token");
+        equal(SpotifyClient.TokenErrorKind.INVALID_GRANT,
+                SpotifyClient.Logic.classifyTokenError(400, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token revoked\"}"),
+                "invalid_grant triggers reconnect needed");
+        equal(SpotifyClient.TokenErrorKind.INVALID_CLIENT,
+                SpotifyClient.Logic.classifyTokenError(400, "{\"error\":\"invalid_client\"}"),
+                "invalid_client keeps tokens and flags config error");
+        equal(SpotifyClient.TokenErrorKind.TRANSIENT,
+                SpotifyClient.Logic.classifyTokenError(503, ""),
+                "5xx treated as transient (tokens preserved)");
+
+        // 429 QUOTA_EXCEEDED vs burst Retry-After
+        SpotifyClient.Limit429 q429 = SpotifyClient.Logic.classify429(
+                "{\"error\":{\"status\":429,\"message\":\"Too many requests\",\"reason\":\"QUOTA_EXCEEDED\"}}", "1800");
+        truth(q429.quotaExceeded && q429.retryAfterMs == 1_800_000L, "QUOTA_EXCEEDED detected and preserves Retry-After window");
+        SpotifyClient.Limit429 r429 = SpotifyClient.Logic.classify429(
+                "{\"error\":{\"status\":429,\"message\":\"Too many requests\"}}", "4");
+        truth(!r429.quotaExceeded && r429.retryAfterMs == 4_000L, "burst 429 without reason honors Retry-After");
+        SpotifyClient.Limit429 r429Clamp = SpotifyClient.Logic.classify429("{}", "120");
+        truth(!r429Clamp.quotaExceeded && r429Clamp.retryAfterMs == 30_000L, "burst 429 Retry-After clamped to 30s");
+        truth(SpotifyClient.Logic.isQuotaBlocked(5000L, 4000L) && !SpotifyClient.Logic.isQuotaBlocked(5000L, 5000L),
+                "isQuotaBlocked checks backoff deadline accurately");
+        truth(SpotifyClient.Logic.describe403(true).contains("Premium"), "403 playback message explains Premium requirement");
+        truth(SpotifyClient.Logic.describe403(false).contains("allowlist"), "403 read message explains User Management allowlist");
+
+        // Per-profile & backup secret classification for Spotify tokens
+        List<String> personalSp = Arrays.asList(Profiles.PERSONAL_STRINGS);
+        truth(personalSp.contains(U.P_SPOTIFY_ACCESS) && personalSp.contains(U.P_SPOTIFY_REFRESH)
+                && personalSp.contains(U.P_SPOTIFY_EXPIRES) && personalSp.contains(U.P_SPOTIFY_USER)
+                && personalSp.contains(U.P_SPOTIFY_USER_ID),
+                "Spotify tokens and user info are stored per-profile");
+        truth(!personalSp.contains(U.P_SPOTIFY_CLIENT_ID), "Spotify client ID is global");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_ACCESS, false)
+                && !Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_REFRESH, false)
+                && Backup.Policy.isSecretKey(U.P_SPOTIFY_ACCESS) && Backup.Policy.isSecretKey(U.P_SPOTIFY_REFRESH),
+                "Spotify tokens excluded from backups as SECRET_KEYS");
+        truth(!Backup.Policy.shouldExportSharedKey(U.P_SPOTIFY_REV, true), "Spotify rev is transient");
     }
 
     /** v1.4.0: profiles model, migration, 24 avatars, and per-profile Continue watching ownership. */

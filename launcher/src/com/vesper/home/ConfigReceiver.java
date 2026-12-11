@@ -121,6 +121,21 @@ public class ConfigReceiver extends BroadcastReceiver {
             ed.putString(U.P_SPOTIFY_CLIENT_ID, scid.trim());
             changed = true;
         }
+        boolean forceExpireSpotify = intent.getBooleanExtra("spotify_force_expire", false);
+        boolean corruptRefreshSpotify = intent.getBooleanExtra("spotify_corrupt_refresh", false);
+        if (intent.hasExtra("spotify_debug_offline")) {
+            boolean off = intent.getBooleanExtra("spotify_debug_offline", false);
+            SpotifyClient.setDebugOffline(off);
+            Log.i(TAG, "spotify_debug_offline=" + off);
+        }
+        if (corruptRefreshSpotify) {
+            ed.putString(U.P_SPOTIFY_REFRESH, "corrupt_spotify_refresh_test");
+            ed.putString(U.P_SPOTIFY_EXPIRES, "1");
+            changed = true;
+        } else if (forceExpireSpotify) {
+            ed.putString(U.P_SPOTIFY_EXPIRES, "1");
+            changed = true;
+        }
         if (changed) ed.apply();
         if (corruptRefreshTrakt || forceExpireTrakt) {
             final Context app = context.getApplicationContext();
@@ -130,6 +145,26 @@ public class ConfigReceiver extends BroadcastReceiver {
                 Log.i(TAG, tag + " refresh " + (tok != null ? "ok" : "failed")
                         + " reconnectNeeded=" + TraktClient.needsReconnect(app));
             });
+        }
+        if (corruptRefreshSpotify || forceExpireSpotify) {
+            final Context app = context.getApplicationContext();
+            final String tag = corruptRefreshSpotify ? "spotify_corrupt_refresh" : "spotify_force_expire";
+            U.IO.execute(() -> {
+                String tok = SpotifyClient.ensureValidToken(app);
+                Log.i(TAG, tag + " refresh " + (tok != null ? "ok" : "failed")
+                        + " reconnectNeeded=" + SpotifyClient.needsReconnect(app));
+            });
+        }
+        if (intent.getBooleanExtra("spotify_probe", false)) {
+            final Context app = context.getApplicationContext();
+            U.IO.execute(() -> SpotifyClient.probeAllEndpoints(app));
+        }
+        String spikeMode = intent.getStringExtra("spotify_connect_spike");
+        if (spikeMode != null && !spikeMode.trim().isEmpty()) {
+            final Context app = context.getApplicationContext();
+            final String m = spikeMode.trim();
+            final String uriArg = intent.getStringExtra("spotify_uri");
+            U.IO.execute(() -> SpotifyClient.probeConnectSpike(app, m, uriArg));
         }
     }
 }

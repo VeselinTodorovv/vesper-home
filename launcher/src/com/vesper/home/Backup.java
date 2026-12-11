@@ -34,7 +34,12 @@ final class Backup {
             U.P_TRAKT_REFRESH,
             U.P_TRAKT_EXPIRES,
             U.P_TRAKT_USER,
-            U.P_SPOTIFY_CLIENT_ID
+            U.P_SPOTIFY_CLIENT_ID,
+            U.P_SPOTIFY_ACCESS,
+            U.P_SPOTIFY_REFRESH,
+            U.P_SPOTIFY_EXPIRES,
+            U.P_SPOTIFY_USER,
+            U.P_SPOTIFY_USER_ID
     ));
 
     private static final Set<String> TRANSIENT_KEYS = new HashSet<>(Arrays.asList(
@@ -42,7 +47,8 @@ final class Backup {
             "wx_code", "wx_day", "wx_temp", "wx_at", "wx_lat", "wx_lon", "wx_name", Weather.P_CC,
             "pl_count", "pl_at", "pl_fp", "pl_guide_at", "pl_guide_fp", "pl_guide_n",
             "pl_err", "pl_guide_err", "pl_guide_try",
-            U.P_PROFILE_REV, U.P_ICON_REV, U.P_WX_REV, U.P_CW_SEEN, U.P_XPERIENCE_REV, U.P_TRAKT_RECONNECT, U.P_TRAKT_REV
+            U.P_PROFILE_REV, U.P_ICON_REV, U.P_WX_REV, U.P_CW_SEEN, U.P_XPERIENCE_REV,
+            U.P_TRAKT_RECONNECT, U.P_TRAKT_REV, U.P_SPOTIFY_RECONNECT, U.P_SPOTIFY_REV
     ));
 
     private static final Set<String> MANUAL_CITY_KEYS = new HashSet<>(Arrays.asList("wx_lat", "wx_lon", Weather.P_CC));
