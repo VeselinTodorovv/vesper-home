@@ -134,6 +134,13 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     // rows & Cinema Dock
     private LinearLayout cwBlock, cwRow, wlBlock, wlRow, svcBlock, svcRow, appsRow;
     private LinearLayout xpMoodBlock, xpMoodRow, xpMoodPosterRow, xpCollectionsBox;
+    private LinearLayout musicBlock, musicRecentBlock, musicRecentRow, musicPlaylistsBlock, musicPlaylistsRow, musicEmptyRow;
+    private TextView musicStatus, musicStatusRecent, musicStatusPlaylists;
+    private ImageView musicLogoRecent, musicLogoPlaylists;
+    private Bitmap spotifyLogoBm;
+    private SpotifyClient.ShelfData spotifyShelf;
+    private boolean spotifyLoading;
+    private int spotifyLoadToken;
     private android.widget.ScrollView shelvesScroll;
     private final List<LinearLayout> xpCollectionRows = new ArrayList<>();
     private final List<XperienceClient.HomeRow> xpMoods = new ArrayList<>();
@@ -478,6 +485,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             lyricsAmbient.releaseBitmaps();
         }
         focusVideo.release();
+        spotifyLogoBm = null;
         U.MAIN.removeCallbacks(wakePicker);
         if (screenOnReg) {
             screenOnReg = false;
@@ -783,6 +791,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 nuvioSig = null;
                 loadNuvio();
             }
+        } else if (U.P_SPOTIFY_ACCESS.equals(key) || U.P_SPOTIFY_RECONNECT.equals(key)
+                || U.P_SPOTIFY_USER.equals(key) || U.P_SPOTIFY_REV.equals(key)) {
+            spotifyShelf = null;
+            fillMusicShelf();
+            if (isMusicShelfVisible()) ensureSpotifyMusicLoaded();
         }
     }
 
@@ -931,6 +944,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             buildContinue(col);
             buildXperience(col);
             buildWatchlist(col);
+            buildMusic(col);
             if (prefs.getBoolean(U.P_APPS_FIRST, true)) {
                 buildApps(col);
                 col.addView(space(14));
@@ -1500,6 +1514,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         trendFailAt = 0;
         nuvioSig = null;
         traktWatchlist = null;
+        spotifyShelf = null;
+        spotifyLoading = false;
         build(true);
         if (started) startBackground();
         fillRows();
@@ -2006,6 +2022,102 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         col.addView(xpCollectionsBox, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
     }
 
+    /** Temporary Music shelf (Phase 4 moves this into Music mode); shown only when signed into Spotify. */
+    private void buildMusic(LinearLayout col) {
+        musicBlock = U.col(this);
+        musicBlock.setClipChildren(false);
+        musicBlock.setClipToPadding(false);
+
+        if (spotifyLogoBm == null) {
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = 8; // 3432x940 -> 429x118 (~200 KB instead of 12.9 MB)
+            spotifyLogoBm = android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.spotify_logo_white, opts);
+        }
+
+        // Empty/loading fallback header (shown only while both rows are empty)
+        musicEmptyRow = U.row(this);
+        musicEmptyRow.setGravity(Gravity.CENTER_VERTICAL);
+        musicEmptyRow.setPadding(V.dp(EDGE), V.dp(12), V.dp(EDGE), V.dp(12));
+        musicEmptyRow.addView(makeSpotifyLogoView(), new LinearLayout.LayoutParams(V.dp(82), V.dp(22)));
+        musicStatus = V.text(this, "", EXTRA_SP, 500, U.alpha(V.TEXT, 0.72f));
+        musicStatus.setSingleLine(true);
+        musicStatus.setEllipsize(TextUtils.TruncateAt.END);
+        musicStatus.setShadowLayer(V.dpf(6), 0, V.dpf(1), 0xB3000000);
+        musicEmptyRow.addView(musicStatus, lp(U.WRAP, U.WRAP, 14, 0, 0, 0));
+        musicEmptyRow.setVisibility(View.GONE);
+        musicBlock.addView(musicEmptyRow, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+
+        // Row 1: Recently played (official Spotify logo right-aligned with >= half-height exclusion zone)
+        musicRecentBlock = U.col(this);
+        musicRecentBlock.setClipChildren(false);
+        musicRecentBlock.setClipToPadding(false);
+        musicLogoRecent = makeSpotifyLogoView();
+        musicStatusRecent = addMusicHeader(musicRecentBlock, "Recently played", "OK to play on TV", musicLogoRecent);
+        musicRecentRow = row(musicRecentBlock, SHELF_GAP, CARD_PAD);
+        musicRecentBlock.addView(space(6));
+        musicRecentBlock.setVisibility(View.GONE);
+        musicBlock.addView(musicRecentBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+
+        // Row 2: Your playlists + Liked Songs (logo smoothly appears here when Recently played scrolls above viewport)
+        musicPlaylistsBlock = U.col(this);
+        musicPlaylistsBlock.setClipChildren(false);
+        musicPlaylistsBlock.setClipToPadding(false);
+        musicLogoPlaylists = makeSpotifyLogoView();
+        musicLogoPlaylists.setAlpha(0f);
+        musicStatusPlaylists = addMusicHeader(musicPlaylistsBlock, "Your playlists", "Liked Songs & playlists", musicLogoPlaylists);
+        musicPlaylistsRow = row(musicPlaylistsBlock, SHELF_GAP, CARD_PAD);
+        musicPlaylistsBlock.addView(space(8));
+        musicPlaylistsBlock.setVisibility(View.GONE);
+        musicBlock.addView(musicPlaylistsBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+
+        musicBlock.setVisibility(View.GONE);
+        col.addView(musicBlock, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+    }
+
+    private ImageView makeSpotifyLogoView() {
+        ImageView logo = new ImageView(this);
+        logo.setScaleType(ImageView.ScaleType.FIT_END);
+        logo.setAdjustViewBounds(true);
+        logo.setContentDescription("Spotify");
+        if (spotifyLogoBm != null) logo.setImageBitmap(spotifyLogoBm);
+        return logo;
+    }
+
+    private TextView addMusicHeader(LinearLayout parent, String title, String defaultExtra, ImageView logoView) {
+        LinearLayout h = U.row(this);
+        h.setGravity(Gravity.CENTER_VERTICAL);
+        // Generous top/bottom padding (>= 11dp = half of 22dp logo height) respects Spotify Design Guidelines exclusion zone
+        h.setPadding(V.dp(EDGE), V.dp(10), V.dp(EDGE), V.dp(6));
+        h.addView(V.caps(this, title, 9.5f, U.alpha(V.TEXT, 0.85f)));
+        TextView extra = V.text(this, defaultExtra, EXTRA_SP, 500, U.alpha(V.TEXT, EXTRA_ALPHA));
+        extra.setSingleLine(true);
+        extra.setEllipsize(TextUtils.TruncateAt.END);
+        extra.setShadowLayer(V.dpf(6), 0, V.dpf(1), 0xB3000000);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, U.WRAP, 1f);
+        elp.setMargins(V.dp(10), 0, V.dp(14), 0);
+        h.addView(extra, elp);
+        h.addView(logoView, new LinearLayout.LayoutParams(V.dp(82), V.dp(22)));
+        parent.addView(h, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+        return extra;
+    }
+
+    private void setMusicStatusText(String overrideMsg) {
+        boolean hasOverride = !TextUtils.isEmpty(overrideMsg);
+        if (musicStatus != null) musicStatus.setText(hasOverride ? overrideMsg : SpotifyClient.username(this));
+        if (musicStatusRecent != null) musicStatusRecent.setText(hasOverride ? overrideMsg : "OK to play on TV");
+        if (musicStatusPlaylists != null) musicStatusPlaylists.setText(hasOverride ? overrideMsg : "Liked Songs & playlists");
+    }
+
+    private void syncMusicLogoFocus(boolean onPlaylistsRow) {
+        boolean recentVisible = musicRecentBlock != null && musicRecentBlock.getVisibility() == View.VISIBLE;
+        if (musicLogoRecent != null) {
+            musicLogoRecent.animate().alpha(onPlaylistsRow && recentVisible ? 0f : 1f).setDuration(180).start();
+        }
+        if (musicLogoPlaylists != null) {
+            musicLogoPlaylists.animate().alpha(onPlaylistsRow || !recentVisible ? 1f : 0f).setDuration(180).start();
+        }
+    }
+
     private void buildApps(LinearLayout col) {
         LinearLayout block = U.col(this);
         appsRow = row(block, 10, 0);
@@ -2093,6 +2205,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         buildContinue(shelvesBox);
         buildXperience(shelvesBox);
         buildWatchlist(shelvesBox);
+        buildMusic(shelvesBox);
         buildServices(shelvesBox);
 
         shelvesScroll = new ServiceActivity.AnchoredScroll(this);
@@ -2129,6 +2242,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             }
         }
         if (shelfShown(wlBlock, wlRow)) out.add(wlRow);
+        if (musicBlock != null && musicBlock.getVisibility() == View.VISIBLE) {
+            if (shelfShown(musicRecentBlock, musicRecentRow)) out.add(musicRecentRow);
+            if (shelfShown(musicPlaylistsBlock, musicPlaylistsRow)) out.add(musicPlaylistsRow);
+        }
         if (svcBlock != null && svcBlock.getVisibility() == View.VISIBLE && svcRow != null && svcRow.getChildCount() > 0) out.add(svcRow);
         return out;
     }
@@ -2211,6 +2328,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             }
             final View target = firstShelfItem();
             if (target != null) target.post(target::requestFocus);
+            ensureSpotifyMusicLoaded();
         } else {
             dockArea.animate().cancel();
             shelvesContainer.animate().cancel();
@@ -2252,6 +2370,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         List<String> names = new ArrayList<>();
         if (shelfShown(cwBlock, cwRow)) names.add("Continue watching");
         if (shelfShown(wlBlock, wlRow)) names.add(wlOnFy ? "For you" : "Watchlist");
+        if (SpotifyClient.isConnected(this)) names.add("Music");
         names.add("Services");
         String first = names.get(0);
         dockCaption.setTextColor(U.alpha(V.TEXT, has ? 0.90f : 0.78f));
@@ -2282,8 +2401,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         fillContinue();
         fillXperienceCollections();
         fillWatchlist();
+        fillMusicShelf();
         fillServices();
         fillApps();
+        if (isMusicShelfVisible()) ensureSpotifyMusicLoaded();
         V.unclip(root);
         if (shelvesScroll != null) {
             shelvesScroll.setClipChildren(true);
@@ -3906,6 +4027,236 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         refreshDockCaption();
     }
 
+    // --- Spotify Music shelf (temporary Home placement; refreshes only when visible, respecting 5m/30m/30m TTLs)
+
+    private boolean isMusicShelfVisible() {
+        return started && (!cinemaDock || shelvesOpen);
+    }
+
+    private void ensureSpotifyMusicLoaded() {
+        if (!SpotifyClient.isConnected(this)) {
+            if (musicBlock != null) musicBlock.setVisibility(View.GONE);
+            return;
+        }
+        if (spotifyShelf == null || SpotifyClient.isDebugOffline() || SpotifyClient.isQuotaLimited()) {
+            spotifyShelf = SpotifyClient.loadCachedShelf(this);
+            fillMusicShelf();
+        }
+        if (!isMusicShelfVisible() || spotifyLoading) return;
+        if (!SpotifyClient.needsShelfRefresh(this)) return;
+        spotifyLoading = true;
+        final int tok = ++spotifyLoadToken;
+        final Context app = getApplicationContext();
+        if (spotifyShelf != null
+                && spotifyShelf.recent.isEmpty() && spotifyShelf.playlists.isEmpty()
+                && TextUtils.isEmpty(spotifyShelf.errorMessage)) {
+            setMusicStatusText("Loading Spotify\u2026");
+        }
+        U.IO.execute(() -> {
+            final SpotifyClient.ShelfData data = SpotifyClient.fetchShelf(app);
+            U.MAIN.post(() -> {
+                if (isDestroyed() || tok != spotifyLoadToken) return;
+                spotifyLoading = false;
+                spotifyShelf = data;
+                fillMusicShelf();
+            });
+        });
+    }
+
+    private void fillMusicShelf() {
+        if (musicBlock == null || musicRecentRow == null || musicPlaylistsRow == null) return;
+        if (!SpotifyClient.isConnected(this)) {
+            musicRecentRow.removeAllViews();
+            musicPlaylistsRow.removeAllViews();
+            musicRecentBlock.setVisibility(View.GONE);
+            musicPlaylistsBlock.setVisibility(View.GONE);
+            musicBlock.setVisibility(View.GONE);
+            refreshDockCaption();
+            return;
+        }
+        if (spotifyShelf == null) {
+            spotifyShelf = SpotifyClient.loadCachedShelf(this);
+        }
+        musicBlock.setVisibility(View.VISIBLE);
+        if (!TextUtils.isEmpty(spotifyShelf.errorMessage)) {
+            setMusicStatusText(spotifyShelf.errorMessage);
+        } else if (spotifyLoading && spotifyShelf.recent.isEmpty() && spotifyShelf.playlists.isEmpty()) {
+            setMusicStatusText("Loading Spotify\u2026");
+        } else {
+            setMusicStatusText("");
+        }
+
+        View cur = getCurrentFocus();
+        boolean hadRecentFocus = cur != null && cur.getParent() == musicRecentRow;
+        boolean hadPlFocus = cur != null && cur.getParent() == musicPlaylistsRow;
+        Object focusTag = (hadRecentFocus || hadPlFocus) ? cur.getTag() : null;
+        int focusIdx = hadRecentFocus ? musicRecentRow.indexOfChild(cur)
+                : (hadPlFocus ? musicPlaylistsRow.indexOfChild(cur) : -1);
+
+        musicRecentRow.removeAllViews();
+        for (int i = 0; i < spotifyShelf.recent.size(); i++) {
+            SpotifyClient.MusicTile tile = spotifyShelf.recent.get(i);
+            FrameLayout card = makeMusicCard(tile, "Recently played");
+            card.setTag("sp:recent:" + i + ":" + tile.trackUri);
+            addToRow(musicRecentRow, card);
+        }
+        musicRecentBlock.setVisibility(musicRecentRow.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+
+        musicPlaylistsRow.removeAllViews();
+        if (spotifyShelf.likedTile != null) {
+            FrameLayout likedCard = makeMusicCard(spotifyShelf.likedTile, "Your library");
+            likedCard.setTag("sp:liked");
+            addToRow(musicPlaylistsRow, likedCard);
+        }
+        for (int i = 0; i < spotifyShelf.playlists.size(); i++) {
+            SpotifyClient.MusicTile tile = spotifyShelf.playlists.get(i);
+            FrameLayout card = makeMusicCard(tile, "Your playlists");
+            card.setTag("sp:pl:" + tile.contextUri);
+            addToRow(musicPlaylistsRow, card);
+        }
+        musicPlaylistsBlock.setVisibility(musicPlaylistsRow.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        if (musicEmptyRow != null) {
+            boolean anyRows = musicRecentRow.getChildCount() > 0 || musicPlaylistsRow.getChildCount() > 0;
+            musicEmptyRow.setVisibility(anyRows ? View.GONE : View.VISIBLE);
+        }
+        syncMusicLogoFocus(hadPlFocus);
+
+        V.unclip(musicBlock);
+        refreshDockCaption();
+
+        if (hadRecentFocus || hadPlFocus) {
+            LinearLayout row = hadRecentFocus ? musicRecentRow : musicPlaylistsRow;
+            View target = null;
+            if (focusTag != null) {
+                for (int i = 0; i < row.getChildCount(); i++) {
+                    if (focusTag.equals(row.getChildAt(i).getTag())) { target = row.getChildAt(i); break; }
+                }
+            }
+            if (target == null && row.getChildCount() > 0) {
+                target = row.getChildAt(Math.max(0, Math.min(focusIdx, row.getChildCount() - 1)));
+            }
+            if (target != null) target.post(target::requestFocus);
+        }
+    }
+
+    private FrameLayout makeMusicCard(final SpotifyClient.MusicTile tile, final String sectionLabel) {
+        int sq = V.dp(102);
+        int pad = V.dp(CARD_PAD);
+        final FrameLayout wrap = new FrameLayout(this);
+        wrap.setFocusable(true);
+        wrap.setFocusableInTouchMode(true);
+        wrap.setClipChildren(false);
+        wrap.setClipToPadding(false);
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(sq + pad * 2, sq + pad * 2));
+
+        final FrameLayout inner = new FrameLayout(this);
+        V.round(inner, 11);
+        if ("liked".equals(tile.kind)) {
+            inner.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[] {0xFF450AF5, 0xFF7B61FF, 0xFF9AC5C5}));
+            View heart = makeLikedHeartView();
+            inner.addView(heart, U.flp(V.dp(34), V.dp(34), Gravity.CENTER, 0, 0, 0, 12));
+        } else {
+            inner.setBackground(V.shape(0xFF151822, 11, V.HAIRLINE));
+            ImageView iv = V.image(this, ImageView.ScaleType.CENTER_CROP);
+            inner.addView(iv, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+            if (!TextUtils.isEmpty(tile.artUrl)) {
+                loadArt(iv, tile.artUrl, sq);
+            }
+        }
+
+        View scrim = new View(this);
+        scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[] {0xDC06080E, 0x7A06080E, 0x0006080E}));
+        inner.addView(scrim, U.flp(U.MATCH, V.dp(44), Gravity.BOTTOM));
+
+        LinearLayout tx = U.col(this);
+        final TextView titleTv = V.text(this, tile.title, 9.5f, 700, V.TEXT);
+        V.ellipsize(titleTv);
+        titleTv.setShadowLayer(V.dpf(4), 0, V.dpf(1), 0xB3000000);
+        tx.addView(titleTv, new LinearLayout.LayoutParams(U.MATCH, U.WRAP));
+
+        final TextView subTv = V.text(this, tile.subtitle, 8f, 500, U.alpha(V.TEXT, 0.78f));
+        V.ellipsize(subTv);
+        subTv.setShadowLayer(V.dpf(4), 0, V.dpf(1), 0xB3000000);
+        if (!TextUtils.isEmpty(tile.subtitle)) {
+            tx.addView(subTv, lp(U.MATCH, U.WRAP, 0, 1, 0, 0));
+        }
+        inner.addView(tx, U.flp(U.MATCH, U.WRAP, Gravity.BOTTOM, 7, 0, 7, 6));
+        wrap.addView(inner, new FrameLayout.LayoutParams(sq, sq, Gravity.CENTER));
+
+        final View ring = new View(this);
+        GradientDrawable rg = V.shape(0, 14, 0);
+        rg.setStroke(V.dp(1.5f), V.FOCUS);
+        ring.setBackground(rg);
+        ring.setAlpha(0f);
+        wrap.addView(ring, new FrameLayout.LayoutParams(U.MATCH, U.MATCH));
+
+        wrap.setContentDescription(tile.title);
+        wrap.setOnFocusChangeListener((v, has) -> {
+            wrap.animate().scaleX(has ? V.FOCUS_ZOOM : 1f).scaleY(has ? V.FOCUS_ZOOM : 1f)
+                    .setDuration(V.FOCUS_MS).setInterpolator(new DecelerateInterpolator()).start();
+            ring.animate().alpha(has ? 1f : 0f).setDuration(V.FOCUS_MS).start();
+            V.marquee(titleTv, has);
+            V.marquee(subTv, has);
+            if (has) {
+                focusVideo.stop();
+                syncMusicLogoFocus(!"recent".equals(tile.kind));
+                String key = "sp:" + tile.kind + ":" + (!tile.contextUri.isEmpty() ? tile.contextUri : tile.trackUri);
+                setHero(key, sectionLabel, tile.title, null,
+                        TextUtils.isEmpty(tile.subtitle) ? "Spotify \u00b7 Press OK to play on TV" : tile.subtitle + "  \u00b7  OK to play",
+                        0f, null, null);
+            }
+        });
+        wrap.setOnClickListener(v -> onMusicTileClick(tile));
+        return wrap;
+    }
+
+    /** Crisp white heart glyph for the Liked Songs tile (standard heart icon, not Spotify's logo). */
+    private View makeLikedHeartView() {
+        return new View(this) {
+            private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path path = new android.graphics.Path();
+            @Override protected void onDraw(android.graphics.Canvas c) {
+                float w = getWidth(), h = getHeight();
+                if (w <= 0 || h <= 0) return;
+                p.setStyle(android.graphics.Paint.Style.FILL);
+                p.setColor(0xF5FFFFFF);
+                path.reset();
+                path.moveTo(w * 0.50f, h * 0.84f);
+                path.cubicTo(w * 0.12f, h * 0.58f, w * 0.06f, h * 0.24f, w * 0.27f, h * 0.16f);
+                path.cubicTo(w * 0.39f, h * 0.11f, w * 0.48f, h * 0.20f, w * 0.50f, h * 0.28f);
+                path.cubicTo(w * 0.52f, h * 0.20f, w * 0.61f, h * 0.11f, w * 0.73f, h * 0.16f);
+                path.cubicTo(w * 0.94f, h * 0.24f, w * 0.88f, h * 0.58f, w * 0.50f, h * 0.84f);
+                path.close();
+                c.drawPath(path, p);
+            }
+        };
+    }
+
+    private void onMusicTileClick(final SpotifyClient.MusicTile tile) {
+        if (tile == null) return;
+        setMusicStatusText("Starting " + tile.title + "\u2026");
+        SpotifyClient.playOnTv(this, tile, new SpotifyClient.PlayCallback() {
+            @Override public void onStatus(String msg) {
+                if (isDestroyed()) return;
+                setMusicStatusText(msg);
+                Toast.makeText(HomeActivity.this, msg, Toast.LENGTH_SHORT).show();
+            }
+            @Override public void onDone(boolean ok, String message) {
+                if (isDestroyed()) return;
+                if (ok) {
+                    setMusicStatusText("");
+                    MediaBridgeService.refreshNow();
+                } else {
+                    String err = TextUtils.isEmpty(message) ? "Couldn't start playback" : message;
+                    setMusicStatusText(err);
+                    Toast.makeText(HomeActivity.this, err, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
     // --- apps (pinned) + All apps (or Cinema Dock icons)
 
     private void fillApps() {
@@ -4126,7 +4477,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (f == null) return false;
         Object p = f.getParent();
         if (p == null) return false;
-        if (p == cwRow || p == wlRow || p == svcRow || p == appsRow || p == xpMoodRow || p == xpMoodPosterRow) return true;
+        if (p == cwRow || p == wlRow || p == svcRow || p == appsRow || p == xpMoodRow || p == xpMoodPosterRow
+                || p == musicRecentRow || p == musicPlaylistsRow) return true;
         return xpCollectionRows.contains(p);
     }
 
